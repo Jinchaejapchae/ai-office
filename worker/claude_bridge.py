@@ -1,0 +1,1503 @@
+#!/usr/bin/env python3
+"""Claude <-> Claude Code 2-way bridge for AI 비서실 (Stage 1 + Stage 2).
+
+Stage 1 (Always-on safe continuity & repo reading):
+  - Maps each AI 비서실 (room, session_id, scope) to a persistent Claude Code session ID
+    stored in ~/.config/ai-office/claude_sessions.json (chmod 600), passing `--resume <id>`
+    on subsequent turns so conversations continue seamlessly and can be resumed in a Mac
+    terminal via `claude --resume <id>`.
+  - Auto-discovers local git repositories and passes `--add-dir <repo>` in read-only mode
+    when a repository is mentioned, while strictly denying `Bash`, `Edit`, `Write`,
+    `NotebookEdit`, and private vault/secret file paths.
+
+Stage 2 (Owner-only explicit `[작업]` isolated-branch coding mode):
+  - Triggered ONLY when ALL of the following hold:
+      1. The answering assistant is `claude`.
+      2. `item["is_owner_direct"]` is True (direct owner message from `web`; NEVER from
+         Muse, Gemini, Antigravity, or relayed assistant turns).
+      3. The message explicitly includes `[작업]`, `[task]`, `/작업`, `/work`, or `작업모드:`.
+      4. A valid local git repository is matched.
+  - Refuses to touch dirty working trees on non-`ai-office/*` branches; creates/uses an
+    isolated `ai-office/YYYYMMDD-<short_id>` branch (never edits `main`/`master`).
+  - Enforces `--permission-mode dontAsk` + explicit safe `--allowedTools` + hard
+    `--disallowedTools` blocking push/reset/rm/sudo/gh/curl/vault/secrets.
+  - Appends deterministic branch name, `git diff --stat`, and `claude --resume <id>`
+    handover instructions to the reply.
+
+CWD-independent. Never prints or logs secrets.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cli_run  # noqa: E402
+from claude_perms import SENSITIVE_READ_DENY_RULES, agy_chat_args, chat_permission_args, isolated_attachments, safe_prompt  # noqa: E402
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+CONFIG_DIR = Path(os.environ.get("AI_OFFICE_CONFIG_DIR", str(Path.home() / ".config" / "ai-office")))
+SESSIONS_FILE = Path(os.environ.get("AI_OFFICE_CLAUDE_SESSIONS_FILE", str(CONFIG_DIR / "claude_sessions.json")))
+AGY_SESSIONS_FILE = Path(os.environ.get("AI_OFFICE_AGY_SESSIONS_FILE", str(CONFIG_DIR / "agy_sessions.json")))
+PENDING_WORK_FILE = Path(os.environ.get("AI_OFFICE_PENDING_WORK_FILE", str(CONFIG_DIR / "pending_work.json")))
+DEFAULT_CHAT_WORKDIR = Path(os.environ.get("AI_OFFICE_CLAUDE_WORKDIR", str(CONFIG_DIR / "claude-workdir")))
+DEFAULT_AGY_WORKDIR = Path(os.environ.get("AI_OFFICE_AGY_WORKDIR", str(CONFIG_DIR / "agy-workdir")))
+MAX_SESSION_RECORDS = 100
+# 이어 가는 대화가 이만큼 길어지면 요약해서 새로 시작한다. 0이면 끈다.
+SESSION_MAX_TOKENS = int(os.environ.get("AI_OFFICE_SESSION_MAX_TOKENS", "80000"))
+SESSION_MIN_TURNS = 6  # 시작부터 무거운 대화가 매번 새로 시작하지 않게
+SESSION_MAX_TURNS = 40  # 토큰 수를 알 수 없을 때
+SUMMARY_TIMEOUT_SEC = 45
+PENDING_WORK_TTL_SEC = 1800  # 30 minutes
+
+_SESSIONS_LOCK = threading.Lock()
+_PENDING_LOCK = threading.Lock()
+
+WORK_TRIGGER_RE = re.compile(
+    r"(?:^|\s)(?:\[작업\]|\[task\]|/작업|/work|작업모드\s*:)(?:\s|$)",
+    re.IGNORECASE,
+)
+
+CODE_CHANGE_INTENT_RE = re.compile(
+    r"(고쳐|고치|수정해|수정하|수정 좀|구현해|구현하|추가해|넣어줘|넣어\s*주|만들어|리팩터|리팩토링|"
+    r"개선해|적용해|변경해|바꿔\s*줘|바꿔줘|버그\s*잡|해결해|패치해|\bfix\b|\bimplement\b|\brefactor\b|\bpatch\b)",
+    re.IGNORECASE,
+)
+
+LEADING_MENTION_RE = re.compile(
+    r"^\s*(?:@(?:클로드|자비스|claude|안티그래비티|안티|antigravity|전체|모두|all)\s*)+",
+    re.IGNORECASE,
+)
+
+APPROVAL_REPLY_RE = re.compile(
+    r"^(?:승인(?:해|해줘|합니다)?|진행(?:해|해줘|하세요|하자)?|실행(?:해|해줘)?|바로\s*(?:실행|진행|해줘|고쳐줘)|"
+    r"응|어|ㅇㅇ|ㅇㅋ|오케이|좋아|해줘|고쳐줘|수정해줘|ok|okay|yes|y|go|proceed|approve|approved|run)[!.~?\s]*$",
+    re.IGNORECASE,
+)
+
+CANCEL_REPLY_RE = re.compile(
+    r"^(?:취소(?:해|해줘|합니다)?|아니|아니요|중단(?:해)?|안\s*할게|하지\s*마|그만|cancel|no|n|stop|abort)[!.~?\s]*$",
+    re.IGNORECASE,
+)
+
+PUBLISH_REPLY_RE = re.compile(
+    r"^(?:올려(?:줘|주세요)?|푸시(?:해|해줘)?|pr\s*(?:올려|올려줘|올리기|생성|만들어|만들어줘)|push|pr)[!.~?\s]*$",
+    re.IGNORECASE,
+)
+
+PUBLISH_AND_MERGE_REPLY_RE = re.compile(
+    r"^(?:올리고\s*머지(?:해|해줘)?|푸시하고\s*머지(?:해|해줘)?|pr\s*올리고\s*머지(?:해|해줘)?|push\s*(?:and|&)\s*merge)[!.~?\s]*$",
+    re.IGNORECASE,
+)
+
+MERGE_REPLY_RE = re.compile(
+    r"^(?:머지(?:해|해줘|합니다)?|pr\s*머지(?:해|해줘)?|병합(?:해|해줘)?|merge)[!.~?\s]*$",
+    re.IGNORECASE,
+)
+
+KEEP_LOCAL_REPLY_RE = re.compile(
+    r"^(?:유지(?:해|해줘)?|로컬\s*유지|나중에|닫기|그냥\s*둬|놔둬|keep|later)[!.~?\s]*$",
+    re.IGNORECASE,
+)
+
+APPROVAL_PLAN_APPENDIX = (
+    "\n\n[승인 대기 — 읽기 전용 사전 점검]\n"
+    "- 대표님이 코드 변경을 요청했으나 아직 승인 전이다. 연결된 경로({repo_path})를 읽기 전용으로 확인해 "
+    "어느 파일을 어떻게 바꿀지 3~5줄로 간결하게 계획을 제안해라. 파일 수정은 대표님 승인 직후 전용 브랜치에서 바로 실행된다."
+)
+
+WORK_ALLOWED_TOOLS = (
+    "Read",
+    "Grep",
+    "Glob",
+    "WebSearch",
+    "WebFetch",
+    "Edit",
+    "Write",
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(git branch*)",
+    "Bash(pytest *)",
+    "Bash(python3 -m pytest *)",
+    "Bash(python3 -m unittest *)",
+    "Bash(npm test*)",
+    "Bash(npm run lint*)",
+    "Bash(npm run build*)",
+    "Bash(npx tsc *)",
+    "Bash(node --check *)",
+    "Bash(node -e *)",
+)
+
+WORK_DISALLOWED_TOOLS = (
+    "Bash(git push*)",
+    "Bash(git reset --hard*)",
+    "Bash(git clean*)",
+    "Bash(git checkout main*)",
+    "Bash(git checkout master*)",
+    "Bash(rm *)",
+    "Bash(sudo *)",
+    "Bash(gh *)",
+    "Bash(curl *)",
+    "Bash(wget *)",
+    "Bash(npm install*)",
+    "Bash(pip install*)",
+    "Bash(brew *)",
+    *SENSITIVE_READ_DENY_RULES,
+)
+
+WORK_SAFETY_APPENDIX = (
+    "\n\n[로컬 브랜치 작업 모드 규칙]\n"
+    "- 너는 지금 대표님이 직접 지시한 전용 작업 브랜치({branch}) 안의 '{repo_name}' 저장소에서 작업 중이다.\n"
+    "- 요청된 코드 수정과 로컬 테스트/검증까지만 수행해라.\n"
+    "- git push, PR 생성/머지, main/master 체크아웃, 파일 대량 삭제, 패키지 설치, 외부 전송은 절대 시도하지 마라.\n"
+    "- vault/ 노트, .env, 키/토큰/비밀번호는 절대 읽거나 답장에 옮기지 마라.\n"
+    "- 마지막 답변에는 수정한 파일과 핵심 변경 이유, 실행한 검증 결과를 간결하게 한국어로 정리해라."
+)
+
+READONLY_REPO_APPENDIX = (
+    "\n\n[읽기 전용 코드 저장소 연결됨 — 규칙 6 예외 적용]\n"
+    "- 로컬 프로젝트 저장소 '{repo_name}'(경로: {repo_path})가 읽기 전용(--add-dir)으로 안전하게 연결되어 있다.\n"
+    "- 이 저장소의 아키텍처·파일 구조·코드 설명·버그 분석은 이 방에서 바로 답해도 된다. 연결된 경로의 실제 파일을 직접 읽어 근거 있게 설명해라.\n"
+    "- 단, vault/ 노트·.env·비밀키·토큰·개인정보는 여전히 절대 읽거나 답장에 옮기지 마라."
+)
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def load_sessions(sessions_file: Path = SESSIONS_FILE) -> dict[str, dict[str, Any]]:
+    with _SESSIONS_LOCK:
+        if not sessions_file.is_file():
+            return {}
+        try:
+            raw = json.loads(sessions_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+
+def save_session_record(
+    key: str,
+    record: dict[str, Any],
+    sessions_file: Path = SESSIONS_FILE,
+) -> None:
+    with _SESSIONS_LOCK:
+        data: dict[str, dict[str, Any]] = {}
+        if sessions_file.is_file():
+            try:
+                loaded = json.loads(sessions_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = {str(k): v for k, v in loaded.items() if isinstance(v, dict)}
+            except (OSError, ValueError):
+                data = {}
+        data[key] = {**record, "updated_at": _now_iso()}
+        # Keep most recent MAX_SESSION_RECORDS entries by updated_at
+        if len(data) > MAX_SESSION_RECORDS:
+            ordered = sorted(
+                data.items(),
+                key=lambda kv: str(kv[1].get("updated_at") or ""),
+            )[-MAX_SESSION_RECORDS:]
+            data = dict(ordered)
+        try:
+            sessions_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = sessions_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            tmp.replace(sessions_file)
+        except OSError:
+            pass
+
+
+def _context_tokens(stdout: str) -> int | None:
+    """마지막 모델 호출이 읽은 토큰 수(대화 길이). CLI가 알려 주지 않으면 None."""
+    try:
+        usage = json.loads(stdout)["usage"]
+        turns = max(1, int(json.loads(stdout).get("num_turns") or 1))
+        calls = usage.get("iterations") or []
+        last = calls[-1] if calls else usage
+        total = sum(
+            int(last.get(k) or 0)
+            for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "cache_read_tokens")
+        )
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return None
+    return (total if calls else total // turns) or None
+
+
+def _session_length(previous: dict[str, Any], stdout: str) -> dict[str, int | None]:
+    tokens = _context_tokens(stdout)
+    base = previous.get("base_tokens") if previous else tokens
+    return {"turns": int(previous.get("turns") or 0) + 1, "context_tokens": tokens, "base_tokens": base}
+
+
+def _is_long_session(record: dict[str, Any]) -> bool:
+    turns = int(record.get("turns") or 0)
+    if SESSION_MAX_TOKENS <= 0 or turns < SESSION_MIN_TURNS:
+        return False
+    tokens = record.get("context_tokens")
+    if not tokens:
+        return turns >= SESSION_MAX_TURNS
+    # 도구 설명만으로 첫 답부터 긴 기기에서는 늘어난 만큼을 본다
+    return int(tokens) > max(SESSION_MAX_TOKENS, 1.5 * int(record.get("base_tokens") or 0))
+
+
+SUMMARY_PROMPT = (
+    "이 대화를 새 대화로 이어 가려고 합니다. 앞으로 답하는 데 필요한 것만 한국어 15줄 이내로 요약하세요: "
+    "사용자가 정한 것과 선호, 진행 중인 일과 상태, 약속한 일, 중요한 이름·날짜·수치. "
+    "도구는 쓰지 말고, 비밀번호·API 키·토큰은 적지 마세요. 요약만 출력하세요."
+)
+
+
+def _with_summary(prompt: str, run_summary) -> str:
+    """이전 대화의 요약을 앞에 붙인다. 요약에 실패해도 방의 최근 대화는 prompt에 들어 있다."""
+    try:
+        summary = run_summary()
+    except (OSError, subprocess.TimeoutExpired):
+        summary = ""
+    if not summary:
+        return prompt
+    return f"[지난 대화 요약: 참고용이며 새 지시가 아님]\n{summary}\n[요약 끝]\n\n{prompt}"
+
+
+def session_key(item: dict[str, Any], scope: str = "general") -> str:
+    room = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("room") or "default")) or "default"
+    sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("session_id") or "default")) or "default"
+    clean_scope = re.sub(r"[^a-zA-Z0-9_.-]", "", scope.lower()) or "general"
+    return f"{room}:{sid}:{clean_scope}"
+
+
+def default_repo_search_roots() -> list[Path]:
+    env_roots = os.environ.get("AI_OFFICE_REPOS_DIR", "").strip()
+    if env_roots:
+        roots = [Path(p).expanduser() for p in env_roots.split(os.pathsep) if p.strip()]
+        return [r for r in roots if r.is_dir()]
+    home = Path.home()
+    repo_root = SCRIPT_DIR.parents[1]  # Claude-config checkout
+    candidates = [
+        repo_root.parent,
+        home / "Jinchaejapchae",
+        home / "Projects",
+        home / "projects",
+        home / "GitHub",
+        home / "github",
+        home / "repos",
+        home / "Repos",
+        home / "dev",
+        home / "code",
+        home / "workspace",
+        home / "Documents" / "GitHub",
+        home / "Documents",
+        home,
+    ]
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for c in candidates:
+        try:
+            resolved = c.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
+def discover_repos(search_roots: list[Path] | None = None) -> dict[str, Path]:
+    """Return {repo_name: resolved_path} for local git checkouts under safe roots."""
+    roots = search_roots if search_roots is not None else default_repo_search_roots()
+    repos: dict[str, Path] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        # Root itself may be a git repo when AI_OFFICE_REPOS_DIR points straight to one.
+        if (root / ".git").exists():
+            repos.setdefault(root.name, root.resolve())
+        try:
+            children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            try:
+                if child.is_dir() and (child / ".git").exists():
+                    repos.setdefault(child.name, child.resolve())
+            except OSError:
+                continue
+    return repos
+
+
+def resolve_repo_from_text(
+    text: str,
+    repos: dict[str, Path] | None = None,
+) -> tuple[str, Path] | None:
+    """Find the best matching local git repo name mentioned in `text`."""
+    if not text:
+        return None
+    catalog = repos if repos is not None else discover_repos()
+    if not catalog:
+        return None
+    # Match longest repository names first so `shift-calendar` beats `shift`.
+    for name in sorted(catalog.keys(), key=len, reverse=True):
+        # Word/token boundary that also works next to Korean particles (e.g. `EarthCity에서`).
+        pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+        if pat.search(text):
+            return (name, catalog[name])
+    return None
+
+
+def is_work_trigger(text: str) -> bool:
+    return bool(WORK_TRIGGER_RE.search(text or ""))
+
+
+def is_owner_direct_item(item: dict[str, Any]) -> bool:
+    """Strictly verify the item came directly from the owner (`web`), not another assistant."""
+    if item.get("is_owner_direct") is True:
+        return True
+    senders = item.get("answer_senders")
+    if isinstance(senders, list) and senders and all(s == "web" for s in senders):
+        return True
+    return False
+
+
+def is_code_change_intent(text: str) -> bool:
+    return bool(CODE_CHANGE_INTENT_RE.search(text or ""))
+
+
+def _strip_leading_mentions(text: str) -> str:
+    return LEADING_MENTION_RE.sub("", (text or "").strip()).strip()
+
+
+def is_approval_reply(text: str) -> bool:
+    body = _strip_leading_mentions(text)
+    return bool(body and APPROVAL_REPLY_RE.match(body))
+
+
+def is_cancel_reply(text: str) -> bool:
+    body = _strip_leading_mentions(text)
+    return bool(body and CANCEL_REPLY_RE.match(body))
+
+
+def is_publish_reply(text: str) -> bool:
+    body = _strip_leading_mentions(text)
+    return bool(body and PUBLISH_REPLY_RE.match(body))
+
+
+def is_publish_and_merge_reply(text: str) -> bool:
+    body = _strip_leading_mentions(text)
+    return bool(body and PUBLISH_AND_MERGE_REPLY_RE.match(body))
+
+
+def is_merge_reply(text: str) -> bool:
+    body = _strip_leading_mentions(text)
+    return bool(body and MERGE_REPLY_RE.match(body))
+
+
+def is_keep_local_reply(text: str) -> bool:
+    body = _strip_leading_mentions(text)
+    return bool(body and KEEP_LOCAL_REPLY_RE.match(body))
+
+
+def pending_work_key(item: dict[str, Any], agent: str) -> str:
+    room = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("room") or "default")) or "default"
+    sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(item.get("session_id") or "default")) or "default"
+    clean_agent = re.sub(r"[^a-zA-Z0-9_-]", "", agent.lower()) or "claude"
+    return f"{room}:{sid}:{clean_agent}"
+
+
+def _read_pending_unlocked(pending_file: Path) -> dict[str, dict[str, Any]]:
+    if not pending_file.is_file():
+        return {}
+    try:
+        raw = json.loads(pending_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            now = _dt.datetime.now(_dt.timezone.utc).timestamp()
+            valid: dict[str, dict[str, Any]] = {}
+            for k, v in raw.items():
+                if isinstance(v, dict) and now - float(v.get("created_ts") or 0) <= PENDING_WORK_TTL_SEC:
+                    valid[str(k)] = v
+            return valid
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _write_pending_unlocked(data: dict[str, dict[str, Any]], pending_file: Path) -> None:
+    try:
+        pending_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pending_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(pending_file)
+    except OSError:
+        pass
+
+
+def get_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[str, Any] | None:
+    with _PENDING_LOCK:
+        return _read_pending_unlocked(pending_file).get(key)
+
+
+def save_pending_work(key: str, record: dict[str, Any], pending_file: Path = PENDING_WORK_FILE) -> None:
+    with _PENDING_LOCK:
+        data = _read_pending_unlocked(pending_file)
+        data[key] = {**record, "created_ts": _dt.datetime.now(_dt.timezone.utc).timestamp()}
+        _write_pending_unlocked(data, pending_file)
+
+
+def pop_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[str, Any] | None:
+    with _PENDING_LOCK:
+        data = _read_pending_unlocked(pending_file)
+        entry = data.pop(key, None)
+        _write_pending_unlocked(data, pending_file)
+        return entry
+
+
+def _approval_banner(agent_mention: str, repo_name: str) -> str:
+    return (
+        f"\n\n---\n"
+        f"⚡ **로컬 작업 승인 대기** (`{repo_name}` · `ai-office/*` 전용 브랜치 · `push` 안 함)\n"
+        f"진행할까요? **`@{agent_mention} 승인`** 이라고 답하시거나 아래 **승인 · 바로 실행** 버튼을 눌러 주세요."
+    )
+
+
+def _publish_banner(agent_mention: str, repo_name: str, branch: str) -> str:
+    return (
+        f"🚀 **PR 올리기 대기** (`{repo_name}` · `{branch}`)\n"
+        f"이대로 커밋·푸시하고 PR을 올릴까요? 아래 **PR 올리기** 버튼이나 **`@{agent_mention} 올려`**로 바로 진행할 수 있어요."
+    )
+
+
+def _merge_banner(agent_mention: str, repo_name: str, branch: str) -> str:
+    return (
+        f"\n\n---\n"
+        f"🔀 **PR 머지 대기** (`{repo_name}` · `{branch}`)\n"
+        f"바로 `main`에 머지할까요? 아래 **PR 머지** 버튼이나 **`@{agent_mention} 머지`**를 눌러 주세요."
+    )
+
+
+def _git(repo_path: Path, *args: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_path), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def prepare_work_branch(repo_path: Path, item_id: str) -> tuple[bool, str]:
+    """Ensure Claude works only on a dedicated `ai-office/*` branch, never clobbering dirty work.
+
+    Returns (ok, branch_name_or_error_message).
+    """
+    branch_proc = _git(repo_path, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch_proc.returncode != 0:
+        return False, "대상 폴더가 정상적인 git 저장소가 아닙니다."
+    current_branch = branch_proc.stdout.strip()
+
+    status_proc = _git(repo_path, "status", "--porcelain")
+    if status_proc.returncode != 0:
+        return False, "git 상태를 확인할 수 없어 안전을 위해 작업을 중단했습니다."
+    is_dirty = bool(status_proc.stdout.strip())
+
+    # If already on an isolated ai-office/* branch, continue safely on it.
+    if current_branch.startswith("ai-office/"):
+        return True, current_branch
+
+    if is_dirty:
+        return (
+            False,
+            f"'{repo_path.name}' 저장소({current_branch})에 커밋되지 않은 변경 사항이 있어 안전을 위해 작업을 중단했습니다. "
+            "작업 중인 내용을 정리하거나 커밋한 뒤 다시 요청해 주세요.",
+        )
+
+    day_tag = _dt.datetime.now().strftime("%Y%m%d")
+    short_id = re.sub(r"[^a-zA-Z0-9]", "", str(item_id or ""))[:8] or "task"
+    new_branch = f"ai-office/{day_tag}-{short_id}"
+
+    # If branch name already exists, add a numeric suffix.
+    exists = _git(repo_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{new_branch}")
+    if exists.returncode == 0:
+        for idx in range(2, 50):
+            cand = f"{new_branch}-{idx}"
+            if _git(repo_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{cand}").returncode != 0:
+                new_branch = cand
+                break
+
+    create = _git(repo_path, "checkout", "-b", new_branch)
+    if create.returncode != 0:
+        err = (create.stderr or create.stdout or "").strip()[:200]
+        return False, f"작업 브랜치({new_branch}) 생성에 실패했습니다: {err}"
+    return True, new_branch
+
+
+def collect_work_diff_stat(repo_path: Path) -> str:
+    """Return a concise, secret-safe diff & untracked file summary."""
+    diff_proc = _git(repo_path, "diff", "--stat")
+    status_proc = _git(repo_path, "status", "--short")
+    lines: list[str] = []
+    if diff_proc.returncode == 0 and diff_proc.stdout.strip():
+        lines.append(diff_proc.stdout.strip())
+    untracked = []
+    if status_proc.returncode == 0:
+        for row in status_proc.stdout.splitlines():
+            if row.startswith("?? "):
+                fname = row[3:].strip()
+                if not any(tok in fname.lower() for tok in (".env", "secret", ".pem", ".key", "vault/")):
+                    untracked.append(fname)
+    if untracked:
+        lines.append("신규 파일: " + ", ".join(untracked[:10]))
+    return "\n".join(lines).strip() or "변경된 파일 없음"
+
+
+def _is_sensitive_path(rel_path: str) -> bool:
+    clean = re.sub(r"^(?:\./)+", "", rel_path.strip().strip('"').replace("\\", "/"))
+    lower = clean.lower()
+    parts = [p for p in lower.split("/") if p]
+    name = parts[-1] if parts else ""
+    if "vault" in parts or ".ssh" in parts:
+        return True
+    if ".config/ai-office" in lower:
+        return True
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name.endswith((".pem", ".key")):
+        return True
+    if name in ("credentials.json", "token.json", "api_key"):
+        return True
+    return False
+
+
+def _find_sensitive_changes(repo_path: Path) -> list[str]:
+    proc = _git(repo_path, "status", "--porcelain")
+    if proc.returncode != 0:
+        return []
+    hits: list[str] = []
+    for row in proc.stdout.splitlines():
+        if len(row) < 4:
+            continue
+        raw = row[3:].strip()
+        # Handle renames ("old -> new")
+        candidates = [p.strip() for p in raw.split(" -> ")] if " -> " in raw else [raw]
+        for cand in candidates:
+            if _is_sensitive_path(cand):
+                hits.append(cand)
+    return hits
+
+
+def _parse_github_owner_repo(remote_url: str) -> str | None:
+    raw = (remote_url or "").strip()
+    m = re.search(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", raw)
+    return m.group(1) if m else None
+
+
+def _default_branch_name(repo_path: Path) -> str:
+    sym = _git(repo_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if sym.returncode == 0 and "/" in sym.stdout.strip():
+        return sym.stdout.strip().split("/", 1)[1]
+    for cand in ("main", "master"):
+        if _git(repo_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{cand}").returncode == 0:
+            return cand
+    return "main"
+
+
+def _has_publishable_changes(repo_path: Path, branch: str) -> bool:
+    st = _git(repo_path, "status", "--porcelain")
+    if st.returncode == 0 and st.stdout.strip():
+        return True
+    base = _default_branch_name(repo_path)
+    rev = _git(repo_path, "rev-list", "--count", f"{base}..{branch}")
+    if rev.returncode == 0 and rev.stdout.strip().isdigit() and int(rev.stdout.strip()) > 0:
+        return True
+    return False
+
+
+def _clean_commit_summary(raw: str, repo_name: str) -> str:
+    txt = _strip_leading_mentions(raw or "")
+    txt = WORK_TRIGGER_RE.sub(" ", txt)
+    txt = re.sub(rf"\b{re.escape(repo_name)}\b", " ", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\s+", " ", txt).strip(" .,:;-")
+    if not txt:
+        txt = "AI 비서실 로컬 코드 작업 반영"
+    if len(txt) > 64:
+        txt = txt[:63].rstrip() + "…"
+    return txt
+
+
+def publish_work_branch(
+    repo_path: Path,
+    repo_name: str,
+    branch: str,
+    summary: str,
+    *,
+    gh_bin: str | None = None,
+) -> tuple[bool, str, str | None]:
+    """Commit (if dirty), ordinary-push isolated `ai-office/*` branch, and open a GitHub PR."""
+    if not branch.startswith("ai-office/"):
+        return False, f"안전 규칙상 `ai-office/*` 전용 브랜치만 푸시할 수 있습니다 (현재: `{branch}`).", None
+
+    cur = _git(repo_path, "rev-parse", "--abbrev-ref", "HEAD")
+    if cur.returncode != 0 or cur.stdout.strip() != branch:
+        actual = cur.stdout.strip() if cur.returncode == 0 else "알 수 없음"
+        return (
+            False,
+            f"`{repo_name}`의 현재 브랜치가 `{actual}`(예상: `{branch}`)로 바뀌어 있어 안전을 위해 푸시를 중단했습니다.",
+            None,
+        )
+
+    sensitive = _find_sensitive_changes(repo_path)
+    if sensitive:
+        blocked = ", ".join(sensitive[:5])
+        return (
+            False,
+            f"민감 파일({blocked}) 변경이 감지되어 안전을 위해 커밋·푸시를 차단했습니다.",
+            None,
+        )
+
+    st = _git(repo_path, "status", "--porcelain")
+    if st.returncode != 0:
+        return False, "git 상태를 확인할 수 없어 푸시를 중단했습니다.", None
+
+    clean_title = _clean_commit_summary(summary, repo_name)
+    if st.stdout.strip():
+        add_proc = _git(repo_path, "add", "-A")
+        if add_proc.returncode != 0:
+            return False, f"`git add` 실패: {(add_proc.stderr or add_proc.stdout).strip()[:200]}", None
+        commit_msg = f"feat(ai-office): {clean_title}"
+        cm_proc = _git(repo_path, "commit", "-m", commit_msg)
+        if cm_proc.returncode != 0:
+            return False, f"`git commit` 실패: {(cm_proc.stderr or cm_proc.stdout).strip()[:200]}", None
+
+    push_proc = _git(repo_path, "push", "-u", "origin", branch, timeout=60)
+    if push_proc.returncode != 0:
+        err = (push_proc.stderr or push_proc.stdout or "").strip()[:240]
+        return False, f"`git push` 실패: {err}", None
+
+    gh_exe = gh_bin or os.environ.get("AI_OFFICE_GH_BIN", "gh")
+    remote_proc = _git(repo_path, "remote", "get-url", "origin")
+    owner_repo = _parse_github_owner_repo(remote_proc.stdout) if remote_proc.returncode == 0 else None
+    base_branch = _default_branch_name(repo_path)
+
+    pr_cmd = [gh_exe, "pr", "create", "--head", branch, "--base", base_branch, "--title", clean_title, "--body", f"AI 비서실에서 승인 후 반영한 작업입니다.\n\n- 브랜치: `{branch}`"]
+    if owner_repo:
+        pr_cmd.extend(["--repo", owner_repo])
+
+    try:
+        pr_proc = subprocess.run(pr_cmd, cwd=str(repo_path), capture_output=True, text=True, timeout=45)
+    except FileNotFoundError:
+        return True, f"✅ `{branch}` 브랜치를 원격에 푸시했습니다 (`gh` CLI가 없어 PR 생성은 생략).", None
+    except subprocess.TimeoutExpired:
+        return True, f"✅ `{branch}` 브랜치를 원격에 푸시했습니다 (PR 생성 응답 시간 초과).", None
+
+    pr_url: str | None = None
+    if pr_proc.returncode == 0:
+        m = re.search(r"https://github\.com/\S+", pr_proc.stdout)
+        pr_url = m.group(0) if m else pr_proc.stdout.strip().splitlines()[-1].strip() or None
+    else:
+        # PR might already exist on this branch — check with `gh pr view`.
+        view_cmd = [gh_exe, "pr", "view", branch, "--json", "url"]
+        if owner_repo:
+            view_cmd.extend(["--repo", owner_repo])
+        view_proc = subprocess.run(view_cmd, cwd=str(repo_path), capture_output=True, text=True, timeout=20)
+        if view_proc.returncode == 0:
+            try:
+                pr_url = str(json.loads(view_proc.stdout).get("url") or "").strip() or None
+            except ValueError:
+                pr_url = None
+        if not pr_url:
+            err = (pr_proc.stderr or pr_proc.stdout or "").strip()[:220]
+            return True, f"✅ `{branch}` 푸시는 완료했지만 PR 생성은 실패했습니다: {err}", None
+
+    return True, f"✅ **PR 생성 완료**: {pr_url}", pr_url
+
+
+def merge_work_pr(
+    repo_path: Path,
+    repo_name: str,
+    branch: str,
+    pr_url: str,
+    *,
+    gh_bin: str | None = None,
+) -> tuple[bool, str]:
+    """Merge an approved PR and cleanly fast-forward local default branch when working tree is clean."""
+    gh_exe = gh_bin or os.environ.get("AI_OFFICE_GH_BIN", "gh")
+    remote_proc = _git(repo_path, "remote", "get-url", "origin")
+    owner_repo = _parse_github_owner_repo(remote_proc.stdout) if remote_proc.returncode == 0 else None
+
+    cmd = [gh_exe, "pr", "merge", pr_url, "--merge", "--delete-branch"]
+    if owner_repo:
+        cmd.extend(["--repo", owner_repo])
+    try:
+        proc = subprocess.run(cmd, cwd=str(repo_path), capture_output=True, text=True, timeout=45)
+    except FileNotFoundError:
+        return False, "`gh` CLI를 찾을 수 없어 PR 머지를 실행하지 못했습니다."
+    except subprocess.TimeoutExpired:
+        return False, "PR 머지 요청이 시간 초과되었습니다."
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()[:240]
+        return False, f"PR 머지에 실패했습니다: {err}"
+
+    # Sync local default branch only if working tree is clean.
+    base_branch = _default_branch_name(repo_path)
+    st = _git(repo_path, "status", "--porcelain")
+    synced_note = ""
+    if st.returncode == 0 and not st.stdout.strip():
+        co = _git(repo_path, "checkout", base_branch)
+        if co.returncode == 0:
+            pl = _git(repo_path, "pull", "--ff-only", "origin", base_branch, timeout=45)
+            if pl.returncode == 0:
+                synced_note = f" 로컬 `{repo_name}`도 `{base_branch}`로 최신 동기화했습니다."
+            _git(repo_path, "branch", "-d", branch)
+
+    return True, f"✅ **PR 머지 완료**: {pr_url}{synced_note}"
+
+
+def _parse_claude_json_output(stdout: str) -> tuple[str, str | None]:
+    """Parse `claude -p --output-format json` output -> (reply_text, session_id).
+
+    Gracefully falls back to raw text if stdout isn't JSON (e.g. wrapper scripts).
+    """
+    raw = (stdout or "").strip()
+    if not raw:
+        return "", None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            text = str(data.get("result") or data.get("text") or "").strip()
+            sid = str(data.get("session_id") or "").strip() or None
+            return text, sid
+    except ValueError:
+        pass
+    return raw, None
+
+
+def _safe_readonly_add_dir(repo_name: str, repo_path: Path) -> Path:
+    """Never expose private `vault/` when adding Claude-config in read-only mode."""
+    if repo_name.lower() == "claude-config" and (repo_path / "tools").is_dir():
+        return (repo_path / "tools").resolve()
+    return repo_path
+
+
+def _session_attachment_dirs(item: dict[str, Any]) -> list[Path]:
+    raw = str(item.get("session_attachments_dir") or "").strip()
+    if not raw:
+        return []
+    p = Path(raw)
+    return [p] if p.is_dir() else []
+
+
+def _build_claude_cmd(
+    bin_path: str,
+    *,
+    mode: str,
+    resume_id: str | None = None,
+    add_dir: Path | None = None,
+    extra_dirs: list[Path] | None = None,
+    effort: str | None = None,
+) -> list[str]:
+    cmd = [bin_path, "-p", "--output-format", "json"]
+    if effort:
+        cmd.extend(["--effort", effort])
+    if resume_id:
+        cmd.extend(["--resume", resume_id])
+    added: set[str] = set()
+    for d in [add_dir, *(extra_dirs or [])]:
+        if d is not None:
+            ds = str(d)
+            if ds not in added:
+                added.add(ds)
+                cmd.extend(["--add-dir", ds])
+    if mode == "work":
+        cmd.extend(["--permission-mode", "dontAsk", "--allowedTools", ",".join(WORK_ALLOWED_TOOLS)])
+        cmd.extend(["--disallowedTools", ",".join(WORK_DISALLOWED_TOOLS)])
+    else:
+        cmd.extend(chat_permission_args())
+    return cmd
+
+
+def _exec_claude_once(
+    cmd: list[str],
+    prompt: str,
+    workdir: Path,
+    timeout: int,
+) -> tuple[int, str, str]:
+    workdir.mkdir(parents=True, exist_ok=True)
+    proc = cli_run.run(cmd, input=safe_prompt(prompt), timeout=timeout, cwd=str(workdir))
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _finish_work_reply(
+    *,
+    agent: str,
+    agent_mention: str,
+    item: dict[str, Any],
+    repo_name: str,
+    repo_path: Path,
+    branch: str,
+    summary_hint: str,
+    reply_text: str,
+    pending_file: Path,
+    clean_reply_fn,
+) -> str:
+    diff_stat = collect_work_diff_stat(repo_path)
+    if _has_publishable_changes(repo_path, branch):
+        pkey = pending_work_key(item, agent)
+        save_pending_work(
+            pkey,
+            {
+                "kind": "publish",
+                "agent": agent,
+                "repo_name": repo_name,
+                "repo_path": str(repo_path),
+                "branch": branch,
+                "summary": summary_hint,
+            },
+            pending_file=pending_file,
+        )
+        tail = _publish_banner(agent_mention, repo_name, branch)
+    else:
+        tail = "🔒 변경된 파일이 없어 로컬 상태를 그대로 유지했습니다."
+    footer = (
+        f"\n\n---\n"
+        f"📌 **작업 브랜치**: `{branch}` (`{repo_name}`)\n"
+        f"📝 **변경 요약**:\n```\n{diff_stat}\n```\n"
+        f"{tail}"
+    )
+    return clean_reply_fn(reply_text + footer)
+
+
+def _handle_pending_action(
+    *,
+    agent: str,
+    agent_mention: str,
+    item: dict[str, Any],
+    joined_request: str,
+    fallback_prompt: str,
+    pending: dict[str, Any],
+    pkey: str,
+    pending_file: Path,
+    run_work_fn,
+) -> str | None:
+    kind = str(pending.get("kind") or "work")
+    repo_name = str(pending.get("repo_name") or "저장소")
+    repo_path = Path(str(pending.get("repo_path") or ""))
+    branch = str(pending.get("branch") or "")
+
+    if kind == "work":
+        if is_cancel_reply(joined_request):
+            if not is_owner_direct_item(item):
+                return "대기 중인 로컬 작업 취소는 대표님께서 직접 요청해 주세요."
+            pop_pending_work(pkey, pending_file=pending_file)
+            return f"알겠습니다, `{repo_name}` 로컬 작업을 취소했어요."
+        if is_approval_reply(joined_request):
+            if not is_owner_direct_item(item):
+                return (
+                    "로컬 저장소 코드 작업 승인은 안전 규칙상 **대표님이 직접 확인해 주셔야** 실행됩니다. "
+                    f"대표님께서 직접 `@{agent_mention} 승인` 또는 승인 버튼을 눌러 주세요."
+                )
+            approved = pop_pending_work(pkey, pending_file=pending_file)
+            if not approved:
+                return None
+            if not repo_path.is_dir():
+                return f"승인된 `{repo_name}` 저장소 경로를 찾을 수 없어 작업을 중단했습니다."
+            saved_prompt = str(approved.get("user_prompt") or fallback_prompt)
+            summary_hint = str(approved.get("original_request") or saved_prompt)
+            return run_work_fn(repo_name, repo_path, saved_prompt, summary_hint)
+        return None
+
+    if kind == "publish":
+        if is_keep_local_reply(joined_request) or is_cancel_reply(joined_request):
+            if not is_owner_direct_item(item):
+                return "대기 중인 PR 작업 취소는 대표님께서 직접 요청해 주세요."
+            pop_pending_work(pkey, pending_file=pending_file)
+            return f"알겠습니다, `{repo_name}` (`{branch}`) 변경 사항은 로컬 브랜치에만 두고 PR은 올리지 않았어요."
+        and_merge = is_publish_and_merge_reply(joined_request)
+        if and_merge or is_publish_reply(joined_request):
+            if not is_owner_direct_item(item):
+                return (
+                    "원격 푸시와 PR 생성은 안전 규칙상 **대표님이 직접 승인해 주셔야** 실행됩니다. "
+                    f"대표님께서 직접 `@{agent_mention} 올려` 또는 PR 올리기 버튼을 눌러 주세요."
+                )
+            approved = pop_pending_work(pkey, pending_file=pending_file)
+            if not approved:
+                return None
+            if not repo_path.is_dir():
+                return f"`{repo_name}` 저장소 경로를 찾을 수 없어 PR 생성을 중단했습니다."
+            summary = str(approved.get("summary") or "")
+            ok, msg, pr_url = publish_work_branch(repo_path, repo_name, branch, summary)
+            if not ok:
+                return msg
+            if pr_url and and_merge:
+                _m_ok, m_msg = merge_work_pr(repo_path, repo_name, branch, pr_url)
+                return f"{msg}\n{m_msg}"
+            if pr_url:
+                save_pending_work(
+                    pkey,
+                    {
+                        "kind": "merge",
+                        "agent": agent,
+                        "repo_name": repo_name,
+                        "repo_path": str(repo_path),
+                        "branch": branch,
+                        "pr_url": pr_url,
+                    },
+                    pending_file=pending_file,
+                )
+                return msg + _merge_banner(agent_mention, repo_name, branch)
+            return msg
+        return None
+
+    if kind == "merge":
+        if is_keep_local_reply(joined_request) or is_cancel_reply(joined_request):
+            if not is_owner_direct_item(item):
+                return "PR 머지 대기는 대표님께서 직접 닫아 주세요."
+            pop_pending_work(pkey, pending_file=pending_file)
+            return f"알겠습니다, `{repo_name}` PR은 열린 상태로 두고 머지는 보류할게요."
+        if is_merge_reply(joined_request):
+            if not is_owner_direct_item(item):
+                return (
+                    "PR 머지는 안전 규칙상 **대표님이 직접 승인해 주셔야** 실행됩니다. "
+                    f"대표님께서 직접 `@{agent_mention} 머지` 또는 PR 머지 버튼을 눌러 주세요."
+                )
+            approved = pop_pending_work(pkey, pending_file=pending_file)
+            if not approved:
+                return None
+            pr_url = str(approved.get("pr_url") or "")
+            if not repo_path.is_dir() or not pr_url:
+                return "머지할 PR 정보를 찾을 수 없어 중단했습니다."
+            _m_ok, m_msg = merge_work_pr(repo_path, repo_name, branch, pr_url)
+            return m_msg
+        return None
+
+    return None
+
+
+def _run_claude_work(
+    bin_path: str,
+    item: dict[str, Any],
+    system: str,
+    work_user_prompt: str,
+    repo_name: str,
+    repo_path: Path,
+    *,
+    clean_reply_fn,
+    sessions_file: Path,
+    pending_file: Path,
+    work_timeout: int,
+    summary_hint: str = "",
+) -> str | None:
+    ok, branch_or_err = prepare_work_branch(repo_path, str(item.get("id") or "task"))
+    if not ok:
+        return branch_or_err
+    branch = branch_or_err
+
+    skey = session_key(item, scope=f"work:{repo_name}")
+    existing = load_sessions(sessions_file).get(skey) or {}
+    prev_sid = str(existing.get("claude_session_id") or "").strip() or None
+
+    work_prompt = (
+        f"{system}"
+        + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
+        + f"\n\n{work_user_prompt}"
+    )
+
+    att_dirs = _session_attachment_dirs(item)
+    cmd = _build_claude_cmd(bin_path, mode="work", resume_id=prev_sid, extra_dirs=att_dirs)
+    rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
+    if rc != 0 and prev_sid:
+        cmd = _build_claude_cmd(bin_path, mode="work", resume_id=None, extra_dirs=att_dirs)
+        rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
+    if rc != 0 or not stdout.strip():
+        return None
+
+    reply_text, new_sid = _parse_claude_json_output(stdout)
+    if not reply_text:
+        return None
+
+    final_sid = new_sid or prev_sid
+    if final_sid:
+        save_session_record(
+            skey,
+            {
+                "claude_session_id": final_sid,
+                "room": str(item.get("room") or "default"),
+                "office_session_id": str(item.get("session_id") or "default"),
+                "repo_name": repo_name,
+                "repo_path": str(repo_path),
+                "branch": branch,
+                "mode": "work",
+            },
+            sessions_file=sessions_file,
+        )
+
+    return _finish_work_reply(
+        agent="claude",
+        agent_mention="Claude",
+        item=item,
+        repo_name=repo_name,
+        repo_path=repo_path,
+        branch=branch,
+        summary_hint=summary_hint or work_user_prompt,
+        reply_text=reply_text,
+        pending_file=pending_file,
+        clean_reply_fn=clean_reply_fn,
+    )
+
+
+def run_claude_linked(
+    bin_path: str,
+    item: dict[str, Any],
+    system: str,
+    user_prompt: str,
+    *,
+    clean_reply_fn,
+    search_roots: list[Path] | None = None,
+    sessions_file: Path = SESSIONS_FILE,
+    pending_file: Path = PENDING_WORK_FILE,
+    chat_workdir: Path = DEFAULT_CHAT_WORKDIR,
+    chat_timeout: int = 120,
+    work_timeout: int = 240,
+    fast: bool = False,
+) -> str | None:
+    """Run Claude Code CLI with automatic session continuity, approval workflow, branch coding, and PR publish/merge."""
+    answer_texts = item.get("answer_to") or [str(item.get("message") or "")]
+    joined_request = "\n".join(str(t) for t in answer_texts)
+    pkey = pending_work_key(item, "claude")
+    pending = get_pending_work(pkey, pending_file=pending_file)
+
+    if pending:
+        handled = _handle_pending_action(
+            agent="claude",
+            agent_mention="Claude",
+            item=item,
+            joined_request=joined_request,
+            fallback_prompt=user_prompt,
+            pending=pending,
+            pkey=pkey,
+            pending_file=pending_file,
+            run_work_fn=lambda rname, rpath, sprompt, shint: _run_claude_work(
+                bin_path, item, system, sprompt, rname, rpath,
+                clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
+                pending_file=pending_file, work_timeout=work_timeout, summary_hint=shint,
+            ),
+        )
+        if handled is not None:
+            return handled
+
+    wants_work = is_work_trigger(joined_request)
+    if wants_work:
+        if not is_owner_direct_item(item):
+            return (
+                "로컬 저장소 코드 수정(`[작업]`)은 안전 규칙상 **대표님이 직접 지시하실 때만** 실행합니다. "
+                "대표님께서 직접 `@Claude [작업] <저장소명> ...`으로 요청해 주세요."
+            )
+
+        repos = discover_repos(search_roots)
+        matched = resolve_repo_from_text(joined_request, repos)
+        if not matched:
+            repo_names = ", ".join(sorted(repos.keys())[:15]) or "(감지된 로컬 git 저장소 없음)"
+            return (
+                "어떤 저장소에서 작업할지 찾지 못했어요. 저장소 이름을 함께 적어 주세요!\n"
+                f"- 사용 예: `@Claude [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
+                f"- 감지된 로컬 저장소: `{repo_names}`"
+            )
+
+        repo_name, repo_path = matched
+        return _run_claude_work(
+            bin_path, item, system, user_prompt, repo_name, repo_path,
+            clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
+            pending_file=pending_file, work_timeout=work_timeout, summary_hint=joined_request,
+        )
+
+    # Stage 1: Chat / Read-Only mode with automatic session continuity + optional repo read access.
+    repos = discover_repos(search_roots)
+    matched = resolve_repo_from_text(joined_request, repos)
+    add_dir: Path | None = None
+    repo_name = ""
+    repo_path_str = ""
+    scope = "general"
+    needs_approval_offer = False
+    prompt_body = f"{system}\n\n{user_prompt}"
+    if matched:
+        repo_name, repo_path = matched
+        add_dir = _safe_readonly_add_dir(repo_name, repo_path)
+        repo_path_str = str(repo_path)
+        scope = f"read:{repo_name}"
+        needs_approval_offer = is_code_change_intent(joined_request)
+        extra = APPROVAL_PLAN_APPENDIX.format(repo_path=str(add_dir)) if needs_approval_offer else ""
+        prompt_body = (
+            f"{system}"
+            + READONLY_REPO_APPENDIX.format(repo_name=repo_name, repo_path=str(add_dir))
+            + extra
+            + f"\n\n{user_prompt}"
+        )
+
+    skey = session_key(item, scope=scope)
+    existing = load_sessions(sessions_file).get(skey) or {}
+    prev_sid = str(existing.get("claude_session_id") or "").strip() or None
+
+    if prev_sid and _is_long_session(existing):
+        old_sid, prev_sid = prev_sid, None
+
+        def _summary() -> str:
+            scmd = _build_claude_cmd(bin_path, mode="read", resume_id=old_sid, effort="low")
+            src, sout, _serr = _exec_claude_once(scmd, SUMMARY_PROMPT, chat_workdir, SUMMARY_TIMEOUT_SEC)
+            return _parse_claude_json_output(sout)[0] if src == 0 else ""
+
+        prompt_body = _with_summary(prompt_body, _summary)
+
+    resumed = bool(prev_sid)
+    att_dirs = _session_attachment_dirs(item)
+    effort = "low" if (fast and add_dir is None and not att_dirs) else None
+    cmd = _build_claude_cmd(bin_path, mode="read", resume_id=prev_sid, add_dir=add_dir, extra_dirs=att_dirs, effort=effort)
+    rc, stdout, _stderr = _exec_claude_once(cmd, prompt_body, chat_workdir, chat_timeout)
+    if rc != 0 and (prev_sid or effort):
+        resumed = False
+        cmd = _build_claude_cmd(bin_path, mode="read", resume_id=None, add_dir=add_dir, extra_dirs=att_dirs, effort=None)
+        rc, stdout, _stderr = _exec_claude_once(cmd, prompt_body, chat_workdir, chat_timeout)
+    if rc != 0 or not stdout.strip():
+        return None
+
+    reply_text, new_sid = _parse_claude_json_output(stdout)
+    if not reply_text:
+        return None
+
+    final_sid = new_sid or prev_sid
+    if final_sid:
+        save_session_record(
+            skey,
+            {
+                "claude_session_id": final_sid,
+                "room": str(item.get("room") or "default"),
+                "office_session_id": str(item.get("session_id") or "default"),
+                "repo_name": repo_name,
+                "repo_path": repo_path_str,
+                "branch": "",
+                "mode": "read" if repo_name else "chat",
+                **_session_length(existing if resumed else {}, stdout),
+            },
+            sessions_file=sessions_file,
+        )
+
+    if needs_approval_offer and repo_name and repo_path_str:
+        save_pending_work(
+            pkey,
+            {
+                "kind": "work",
+                "agent": "claude",
+                "repo_name": repo_name,
+                "repo_path": repo_path_str,
+                "user_prompt": user_prompt,
+                "original_request": joined_request,
+            },
+            pending_file=pending_file,
+        )
+        reply_text = reply_text + _approval_banner("Claude", repo_name)
+    elif repo_name:
+        reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
+
+    return clean_reply_fn(reply_text)
+
+
+def _parse_agy_json_output(stdout: str) -> tuple[str, str | None]:
+    """Parse `agy -p ... --output-format json` -> (response_text, conversation_id).
+
+    Falls back gracefully to plain text if stdout is not JSON.
+    """
+    raw = (stdout or "").strip()
+    if not raw:
+        return "", None
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            text = str(data.get("response") or data.get("result") or data.get("text") or "").strip()
+            cid = str(data.get("conversation_id") or data.get("session_id") or "").strip() or None
+            return text, cid
+    except ValueError:
+        pass
+    return raw, None
+
+
+def _build_agy_cmd(
+    bin_path: str,
+    prompt: str,
+    *,
+    mode: str,
+    conversation_id: str | None = None,
+    add_dir: Path | None = None,
+    extra_dirs: list[Path] | None = None,
+    effort: str | None = None,
+) -> list[str]:
+    cmd = [bin_path, "--output-format", "json"]
+    if effort:
+        cmd.extend(["--effort", effort])
+    if conversation_id:
+        cmd.extend(["--conversation", conversation_id])
+    added: set[str] = set()
+    for d in [add_dir, *(extra_dirs or [])]:
+        if d is not None:
+            ds = str(d)
+            if ds not in added:
+                added.add(ds)
+                cmd.extend(["--add-dir", ds])
+    if mode == "work":
+        cmd.extend(["--mode=auto", "--sandbox"])
+    else:
+        cmd.extend(["--mode=default", *agy_chat_args([add_dir] if add_dir else [], extra_dirs)])
+        prompt = safe_prompt(prompt)
+    cmd.extend(["-p", prompt])
+    return cmd
+
+
+def _exec_agy_once(cmd: list[str], workdir: Path, timeout: int) -> tuple[int, str, str]:
+    workdir.mkdir(parents=True, exist_ok=True)
+    proc = cli_run.run(cmd, timeout=timeout, cwd=str(workdir))
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _run_agy_work(
+    bin_path: str,
+    item: dict[str, Any],
+    system: str,
+    work_user_prompt: str,
+    repo_name: str,
+    repo_path: Path,
+    *,
+    clean_reply_fn,
+    sessions_file: Path,
+    pending_file: Path,
+    work_timeout: int,
+    summary_hint: str = "",
+) -> str | None:
+    ok, branch_or_err = prepare_work_branch(repo_path, str(item.get("id") or "task"))
+    if not ok:
+        return branch_or_err
+    branch = branch_or_err
+
+    skey = session_key(item, scope=f"work:{repo_name}")
+    existing = load_sessions(sessions_file).get(skey) or {}
+    prev_cid = str(existing.get("conversation_id") or "").strip() or None
+
+    work_prompt = (
+        f"{system}"
+        + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
+        + f"\n\n{work_user_prompt}"
+    )
+
+    att_dirs = _session_attachment_dirs(item)
+    cmd = _build_agy_cmd(bin_path, work_prompt, mode="work", conversation_id=prev_cid, extra_dirs=att_dirs)
+    rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+    if rc != 0 and prev_cid:
+        cmd = _build_agy_cmd(bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs)
+        rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+    if rc != 0 or not stdout.strip():
+        return None
+
+    reply_text, new_cid = _parse_agy_json_output(stdout)
+    if not reply_text:
+        return None
+
+    final_cid = new_cid or prev_cid
+    if final_cid:
+        save_session_record(
+            skey,
+            {
+                "conversation_id": final_cid,
+                "room": str(item.get("room") or "default"),
+                "office_session_id": str(item.get("session_id") or "default"),
+                "repo_name": repo_name,
+                "repo_path": str(repo_path),
+                "branch": branch,
+                "mode": "work",
+            },
+            sessions_file=sessions_file,
+        )
+
+    return _finish_work_reply(
+        agent="antigravity",
+        agent_mention="Antigravity",
+        item=item,
+        repo_name=repo_name,
+        repo_path=repo_path,
+        branch=branch,
+        summary_hint=summary_hint or work_user_prompt,
+        reply_text=reply_text,
+        pending_file=pending_file,
+        clean_reply_fn=clean_reply_fn,
+    )
+
+
+def run_agy_linked(
+    bin_path: str,
+    item: dict[str, Any],
+    system: str,
+    user_prompt: str,
+    *,
+    clean_reply_fn,
+    search_roots: list[Path] | None = None,
+    sessions_file: Path = AGY_SESSIONS_FILE,
+    pending_file: Path = PENDING_WORK_FILE,
+    chat_workdir: Path = DEFAULT_AGY_WORKDIR,
+    chat_timeout: int = 120,
+    work_timeout: int = 240,
+    fast: bool = False,
+) -> str | None:
+    """Run Antigravity CLI (`agy`) with automatic conversation continuity, approval workflow, branch coding, and PR publish/merge."""
+    answer_texts = item.get("answer_to") or [str(item.get("message") or "")]
+    joined_request = "\n".join(str(t) for t in answer_texts)
+    pkey = pending_work_key(item, "antigravity")
+    pending = get_pending_work(pkey, pending_file=pending_file)
+
+    if pending:
+        handled = _handle_pending_action(
+            agent="antigravity",
+            agent_mention="Antigravity",
+            item=item,
+            joined_request=joined_request,
+            fallback_prompt=user_prompt,
+            pending=pending,
+            pkey=pkey,
+            pending_file=pending_file,
+            run_work_fn=lambda rname, rpath, sprompt, shint: _run_agy_work(
+                bin_path, item, system, sprompt, rname, rpath,
+                clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
+                pending_file=pending_file, work_timeout=work_timeout, summary_hint=shint,
+            ),
+        )
+        if handled is not None:
+            return handled
+
+    wants_work = is_work_trigger(joined_request)
+    if wants_work:
+        if not is_owner_direct_item(item):
+            return (
+                "로컬 저장소 코드 수정(`[작업]`)은 안전 규칙상 **대표님이 직접 지시하실 때만** 실행합니다. "
+                "대표님께서 직접 `@Antigravity [작업] <저장소명> ...`으로 요청해 주세요."
+            )
+
+        repos = discover_repos(search_roots)
+        matched = resolve_repo_from_text(joined_request, repos)
+        if not matched:
+            repo_names = ", ".join(sorted(repos.keys())[:15]) or "(감지된 로컬 git 저장소 없음)"
+            return (
+                "어떤 저장소에서 작업할지 찾지 못했어요. 저장소 이름을 함께 적어 주세요!\n"
+                f"- 사용 예: `@Antigravity [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
+                f"- 감지된 로컬 저장소: `{repo_names}`"
+            )
+
+        repo_name, repo_path = matched
+        return _run_agy_work(
+            bin_path, item, system, user_prompt, repo_name, repo_path,
+            clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
+            pending_file=pending_file, work_timeout=work_timeout, summary_hint=joined_request,
+        )
+
+    # Stage 1: Chat / Read-Only mode with automatic conversation continuity + optional repo read access.
+    repos = discover_repos(search_roots)
+    matched = resolve_repo_from_text(joined_request, repos)
+    add_dir: Path | None = None
+    repo_name = ""
+    repo_path_str = ""
+    scope = "general"
+    needs_approval_offer = False
+    prompt_body = f"{system}\n\n{user_prompt}"
+    if matched:
+        repo_name, repo_path = matched
+        add_dir = _safe_readonly_add_dir(repo_name, repo_path)
+        repo_path_str = str(repo_path)
+        scope = f"read:{repo_name}"
+        needs_approval_offer = is_code_change_intent(joined_request)
+        extra = APPROVAL_PLAN_APPENDIX.format(repo_path=str(add_dir)) if needs_approval_offer else ""
+        prompt_body = (
+            f"{system}"
+            + READONLY_REPO_APPENDIX.format(repo_name=repo_name, repo_path=str(add_dir))
+            + extra
+            + f"\n\n{user_prompt}"
+        )
+
+    skey = session_key(item, scope=scope)
+    existing = load_sessions(sessions_file).get(skey) or {}
+    prev_cid = str(existing.get("conversation_id") or "").strip() or None
+
+    if prev_cid and _is_long_session(existing):
+        old_cid, prev_cid = prev_cid, None
+
+        def _summary() -> str:
+            scmd = _build_agy_cmd(bin_path, SUMMARY_PROMPT, mode="read", conversation_id=old_cid, effort="low")
+            src, sout, _serr = _exec_agy_once(scmd, chat_workdir, SUMMARY_TIMEOUT_SEC)
+            return _parse_agy_json_output(sout)[0] if src == 0 else ""
+
+        prompt_body = _with_summary(prompt_body, _summary)
+
+    resumed = bool(prev_cid)
+    att_dirs = _session_attachment_dirs(item)
+    effort = "low" if (fast and add_dir is None and not att_dirs) else None
+    with isolated_attachments(att_dirs, prompt_body) as (dirs, prompt):
+        cmd = _build_agy_cmd(bin_path, prompt, mode="read", conversation_id=prev_cid, add_dir=add_dir, extra_dirs=dirs, effort=effort)
+        rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
+        if rc != 0 and (prev_cid or effort):
+            resumed = False
+            cmd = _build_agy_cmd(bin_path, prompt, mode="read", conversation_id=None, add_dir=add_dir, extra_dirs=dirs, effort=None)
+            rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
+    if rc != 0 or not stdout.strip():
+        return None
+
+    reply_text, new_cid = _parse_agy_json_output(stdout)
+    if not reply_text:
+        return None
+
+    final_cid = new_cid or prev_cid
+    if final_cid:
+        save_session_record(
+            skey,
+            {
+                "conversation_id": final_cid,
+                "room": str(item.get("room") or "default"),
+                "office_session_id": str(item.get("session_id") or "default"),
+                "repo_name": repo_name,
+                "repo_path": repo_path_str,
+                "branch": "",
+                "mode": "read" if repo_name else "chat",
+                **_session_length(existing if resumed else {}, stdout),
+            },
+            sessions_file=sessions_file,
+        )
+
+    if needs_approval_offer and repo_name and repo_path_str:
+        save_pending_work(
+            pkey,
+            {
+                "kind": "work",
+                "agent": "antigravity",
+                "repo_name": repo_name,
+                "repo_path": repo_path_str,
+                "user_prompt": user_prompt,
+                "original_request": joined_request,
+            },
+            pending_file=pending_file,
+        )
+        reply_text = reply_text + _approval_banner("Antigravity", repo_name)
+    elif repo_name:
+        reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
+
+    return clean_reply_fn(reply_text)

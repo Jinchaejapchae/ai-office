@@ -1,0 +1,5899 @@
+import AppKit
+import Foundation
+import UserNotifications
+import SwiftUI
+import UniformTypeIdentifiers
+import WebKit
+
+enum WorkspaceTab: String, CaseIterable {
+    case preview = "시각화"
+    case files = "파일"
+    case board = "협업 보드"
+}
+
+enum ArtifactKind: Equatable {
+    case html
+    case svg
+    case mermaid
+    case markdownDoc
+    case code
+    case image
+    case pdf
+    case zip
+    case attachmentFile
+}
+
+struct WorkspaceArtifact: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let filename: String
+    let language: String
+    let kind: ArtifactKind
+    let source: String
+    let createdAt: String?
+    let inlineContent: String?
+    let attachmentPath: String?
+
+    var iconName: String {
+        switch kind {
+        case .html, .svg, .mermaid: return "sparkles.rectangle.stack"
+        case .markdownDoc: return "doc.text.magnifyingglass"
+        case .image: return "photo"
+        case .pdf: return "doc.richtext"
+        case .zip: return "archivebox"
+        case .code: return "doc.text"
+        case .attachmentFile: return "doc"
+        }
+    }
+
+    var isVisualWeb: Bool {
+        kind == .html || kind == .svg || kind == .mermaid || kind == .markdownDoc
+    }
+}
+
+enum ArtifactExtractor {
+    private static let fenceOpenRegex = try? NSRegularExpression(
+        pattern: #"^\s*(`{3,})\s*([A-Za-z0-9_+.-]*)(?:[:\s]+([^\n`]+))?\s*$"#,
+        options: []
+    )
+    private static let fenceCloseRegex = try? NSRegularExpression(
+        pattern: #"^\s*(`{3,})\s*$"#,
+        options: []
+    )
+    private static let htmlTitleRegex = try? NSRegularExpression(
+        pattern: #"<title[^>]*>([\s\S]*?)</title>"#,
+        options: [.caseInsensitive]
+    )
+
+    private struct ParsedFence {
+        let lang: String
+        let filename: String
+        let body: String
+        let isVisual: Bool
+    }
+
+    private static func isVisualBlock(lang: String, body: String) -> Bool {
+        if lang == "html" || lang == "htm" || lang == "svg" || lang == "mermaid" {
+            return true
+        }
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lang.isEmpty && (trimmed.hasPrefix("<!doctype html") || trimmed.hasPrefix("<html") || trimmed.hasPrefix("<svg")) {
+            return true
+        }
+        return false
+    }
+
+    private static func repairTruncatedVisual(lang: String, body: String) -> String {
+        let lower = body.lowercased()
+        var out = body
+        if lang == "html" || lang == "htm" || lower.contains("<!doctype html") || lower.contains("<html") {
+            let lastScriptOpen = lower.range(of: "<script", options: .backwards)?.lowerBound
+            let lastScriptClose = lower.range(of: "</script", options: .backwards)?.lowerBound
+            if let so = lastScriptOpen, (lastScriptClose == nil || so > lastScriptClose!) {
+                out += "\n</script>"
+            }
+            let lastStyleOpen = lower.range(of: "<style", options: .backwards)?.lowerBound
+            let lastStyleClose = lower.range(of: "</style", options: .backwards)?.lowerBound
+            if let so = lastStyleOpen, (lastStyleClose == nil || so > lastStyleClose!) {
+                out += "\n</style>"
+            }
+            if !lower.contains("</body>") { out += "\n</body>" }
+            if !lower.contains("</html>") { out += "\n</html>" }
+        } else if lang == "svg" || lower.contains("<svg") {
+            if !lower.contains("</svg>") { out += "\n</svg>" }
+        }
+        return out
+    }
+
+    private static func extractHTMLTitleFilename(_ html: String) -> String? {
+        guard let re = htmlTitleRegex else { return nil }
+        let ns = html as NSString
+        guard let m = re.firstMatch(in: html, range: NSRange(location: 0, length: ns.length)),
+              m.range(at: 1).location != NSNotFound else { return nil }
+        let rawTitle = ns.substring(with: m.range(at: 1))
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawTitle.isEmpty { return nil }
+        let forbidden = CharacterSet(charactersIn: "/\\:?*\"<>|")
+        let cleaned = rawTitle.components(separatedBy: forbidden).joined(separator: " ")
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let shortened = cleaned.count > 40 ? String(cleaned.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+        return shortened.lowercased().hasSuffix(".html") ? shortened : "\(shortened).html"
+    }
+
+    private static func parseFences(in text: String) -> (fences: [ParsedFence], strippedText: String) {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+        var fences: [ParsedFence] = []
+        var keptLines: [String] = []
+
+        var inFence = false
+        var openTickCount = 3
+        var openLang = ""
+        var openFilename = ""
+        var openHeaderLine = ""
+        var buffer: [String] = []
+
+        for line in lines {
+            if !inFence {
+                if let re = fenceOpenRegex {
+                    let ns = line as NSString
+                    if let m = re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+                        let ticks = m.range(at: 1).location != NSNotFound ? ns.substring(with: m.range(at: 1)) : "```"
+                        let lang = m.range(at: 2).location != NSNotFound ? ns.substring(with: m.range(at: 2)).lowercased() : ""
+                        let fname = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                        inFence = true
+                        openTickCount = ticks.count
+                        openLang = lang
+                        openFilename = fname
+                        openHeaderLine = line
+                        buffer = []
+                        continue
+                    }
+                }
+                keptLines.append(line)
+            } else {
+                var isClosing = false
+                if let re = fenceCloseRegex {
+                    let ns = line as NSString
+                    if let m = re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+                       m.range(at: 1).location != NSNotFound {
+                        let closeTicks = ns.substring(with: m.range(at: 1))
+                        if closeTicks.count >= openTickCount {
+                            isClosing = true
+                        }
+                    }
+                }
+                if isClosing {
+                    let body = buffer.joined(separator: "\n")
+                    let visual = isVisualBlock(lang: openLang, body: body)
+                    if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fences.append(ParsedFence(lang: openLang, filename: openFilename, body: body, isVisual: visual))
+                    }
+                    if !visual {
+                        keptLines.append(openHeaderLine)
+                        keptLines.append(contentsOf: buffer)
+                        keptLines.append(line)
+                    }
+                    inFence = false
+                    openLang = ""
+                    openFilename = ""
+                    openHeaderLine = ""
+                    buffer = []
+                } else {
+                    buffer.append(line)
+                }
+            }
+        }
+
+        // Recover truncated/unclosed trailing visual fence (e.g. HTML/SVG cut off before closing ```)
+        if inFence {
+            let rawBody = buffer.joined(separator: "\n")
+            if isVisualBlock(lang: openLang, body: rawBody),
+               !rawBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let repaired = repairTruncatedVisual(lang: openLang, body: rawBody)
+                fences.append(ParsedFence(lang: openLang, filename: openFilename, body: repaired, isVisual: true))
+            } else {
+                keptLines.append(openHeaderLine)
+                keptLines.append(contentsOf: buffer)
+            }
+        }
+
+        var stripped = keptLines.joined(separator: "\n")
+        while stripped.contains("\n\n\n") {
+            stripped = stripped.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        }
+        return (fences, stripped.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func isSubstantiveDeliverable(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 120 { return true }
+        if trimmed.contains("\n#") || trimmed.hasPrefix("#") || trimmed.contains("\n- ") || trimmed.contains("\n1. ") || trimmed.contains("|") {
+            return trimmed.count >= 50
+        }
+        return false
+    }
+
+    static func extract(from items: [ChatItem], includeDocs: Bool = true) -> [WorkspaceArtifact] {
+        var list: [WorkspaceArtifact] = []
+        var latestByAgent: [String: (item: ChatItem, text: String)] = [:]
+        for item in items {
+            let text = (item.source == "web" ? item.message : item.reply) ?? ""
+            if !text.isEmpty && text.contains("```") {
+                let parsed = parseFences(in: text)
+                for (idx, block) in parsed.fences.enumerated() {
+                    let langRaw = block.lang
+                    let nameRaw = block.filename
+                    let body = block.body
+                    if body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+
+                    let kind: ArtifactKind
+                    let defaultExt: String
+                    let lowerBody = body.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    switch langRaw {
+                    case "html", "htm":
+                        kind = .html; defaultExt = "html"
+                    case "svg":
+                        kind = .svg; defaultExt = "svg"
+                    case "mermaid":
+                        kind = .mermaid; defaultExt = "mmd"
+                    case "md", "markdown":
+                        kind = .code; defaultExt = "md"
+                    case "csv":
+                        kind = .code; defaultExt = "csv"
+                    case "json":
+                        kind = .code; defaultExt = "json"
+                    case "py", "python":
+                        kind = .code; defaultExt = "py"
+                    case "js", "javascript":
+                        kind = .code; defaultExt = "js"
+                    case "ts", "typescript":
+                        kind = .code; defaultExt = "ts"
+                    case "swift":
+                        kind = .code; defaultExt = "swift"
+                    default:
+                        if lowerBody.hasPrefix("<!doctype html") || lowerBody.hasPrefix("<html") {
+                            kind = .html; defaultExt = "html"
+                        } else if lowerBody.hasPrefix("<svg") {
+                            kind = .svg; defaultExt = "svg"
+                        } else {
+                            kind = .code; defaultExt = langRaw.isEmpty ? "txt" : langRaw
+                        }
+                    }
+                    let titleName = (kind == .html && nameRaw.isEmpty) ? extractHTMLTitleFilename(body) : nil
+                    let fallbackName = "\(item.source)-\(kind == .code ? "file" : "visual")-\(idx + 1).\(defaultExt)"
+                    let filename = !nameRaw.isEmpty ? nameRaw : (titleName ?? fallbackName)
+                    list.append(WorkspaceArtifact(
+                        id: "code-\(item.id)-\(idx)",
+                        title: filename,
+                        filename: filename,
+                        language: langRaw.isEmpty ? defaultExt : langRaw,
+                        kind: kind,
+                        source: item.source,
+                        createdAt: item.replied_at ?? item.created_at,
+                        inlineContent: body,
+                        attachmentPath: nil
+                    ))
+                }
+            }
+            if includeDocs && item.source != "web" && item.passed != true {
+                if item.kind == "conclusion", let c = item.conclusion {
+                    var lines: [String] = ["# 회의 결론 · 통합 요약"]
+                    if let d = c.decided, !d.isEmpty {
+                        lines.append("\n## 결정된 내용")
+                        for row in d { lines.append("- \(row)") }
+                    }
+                    if let h = c.held, !h.isEmpty {
+                        lines.append("\n## 보류 · 추가 확인")
+                        for row in h { lines.append("- \(row)") }
+                    }
+                    if let o = c.owners?.values, !o.isEmpty {
+                        lines.append("\n## 담당자\n" + o.joined(separator: ", "))
+                    }
+                    if let a = c.approval_needed?.text, !a.isEmpty {
+                        lines.append("\n## 대표님 확인 필요\n\(a)")
+                    }
+                    let md = lines.joined(separator: "\n")
+                    list.append(WorkspaceArtifact(
+                        id: "concl-\(item.id)",
+                        title: "결론-요약.html",
+                        filename: "결론-요약.html",
+                        language: "html",
+                        kind: .markdownDoc,
+                        source: item.source,
+                        createdAt: item.replied_at ?? item.created_at,
+                        inlineContent: md,
+                        attachmentPath: nil
+                    ))
+                } else if !text.isEmpty {
+                    let clean = stripVisualBlocks(from: text)
+                    if isSubstantiveDeliverable(clean) {
+                        latestByAgent[item.source] = (item: item, text: clean)
+                        let agentName = OfficeCatalog.displayName(for: item.source)
+                        list.append(WorkspaceArtifact(
+                            id: "doc-\(item.id)",
+                            title: "\(agentName)-리포트.html",
+                            filename: "\(agentName)-리포트.html",
+                            language: "html",
+                            kind: .markdownDoc,
+                            source: item.source,
+                            createdAt: item.replied_at ?? item.created_at,
+                            inlineContent: "# \(agentName) 결과물\n\n\(clean)",
+                            attachmentPath: nil
+                        ))
+                    }
+                }
+            }
+            if let files = item.attachments {
+                for att in files {
+                    guard let path = att.url else { continue }
+                    let fname = att.filename ?? "첨부파일"
+                    let lower = fname.lowercased()
+                    let kind: ArtifactKind
+                    if att.kind == "image" || lower.hasSuffix(".png") || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".webp") || lower.hasSuffix(".gif") {
+                        kind = .image
+                    } else if lower.hasSuffix(".pdf") {
+                        kind = .pdf
+                    } else if lower.hasSuffix(".html") || lower.hasSuffix(".htm") {
+                        kind = .html
+                    } else if lower.hasSuffix(".svg") {
+                        kind = .svg
+                    } else if lower.hasSuffix(".zip") {
+                        kind = .zip
+                    } else {
+                        kind = .attachmentFile
+                    }
+                    list.append(WorkspaceArtifact(
+                        id: "att-\(item.id)-\(att.id)",
+                        title: fname,
+                        filename: fname,
+                        language: (fname as NSString).pathExtension.lowercased(),
+                        kind: kind,
+                        source: item.source,
+                        createdAt: item.replied_at ?? item.created_at,
+                        inlineContent: nil,
+                        attachmentPath: path
+                    ))
+                }
+            }
+        }
+        let reversed = Array(list.reversed())
+        let realFiles = reversed.filter { art in art.kind != .markdownDoc }
+        var docFiles = reversed.filter { art in art.kind == .markdownDoc }
+        if includeDocs && latestByAgent.count >= 2 {
+            var sections: [String] = ["# 비서실 통합 리포트"]
+            for agent in OfficeCatalog.agents {
+                if let entry = latestByAgent[agent.id] {
+                    sections.append("## \(agent.displayName)\n\n\(entry.text)")
+                }
+            }
+            let combinedMD = sections.joined(separator: "\n\n---\n\n")
+            let combined = WorkspaceArtifact(
+                id: "combined-\(items.last?.id ?? "latest")",
+                title: "통합-리포트.html",
+                filename: "통합-리포트.html",
+                language: "html",
+                kind: .markdownDoc,
+                source: "muse",
+                createdAt: items.last?.replied_at ?? items.last?.created_at,
+                inlineContent: combinedMD,
+                attachmentPath: nil
+            )
+            docFiles.insert(combined, at: 0)
+        }
+        return realFiles + docFiles
+    }
+
+    static func stripVisualBlocks(from text: String) -> String {
+        guard text.contains("```") else { return text }
+        return parseFences(in: text).strippedText
+    }
+
+    private static func containsMathSyntax(_ text: String) -> Bool {
+        return text.contains("$$") || text.contains("\\(") || text.contains("\\[") || text.contains("$")
+    }
+
+    private static let katexAutoInjectSnippet = """
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="if(window.renderMathInElement){renderMathInElement(document.body,{delimiters:[{left:'$$',right:'$$',display:true},{left:'\\\\[',right:'\\\\]',display:true},{left:'\\\\(',right:'\\\\)',display:false},{left:'$',right:'$',display:false}],ignoredTags:['script','noscript','style','textarea','pre','code'],throwOnError:false});}"></script>
+    """
+
+    static func injectKaTeXIfNeeded(_ html: String) -> String {
+        let lower = html.lowercased()
+        if lower.contains("katex") || lower.contains("mathjax") {
+            return html
+        }
+        guard containsMathSyntax(html) else { return html }
+        if let headRange = html.range(of: "</head>", options: .caseInsensitive) {
+            var copy = html
+            copy.insert(contentsOf: "\n" + katexAutoInjectSnippet + "\n", at: headRange.lowerBound)
+            return copy
+        }
+        if let bodyRange = html.range(of: "</body>", options: .caseInsensitive) {
+            var copy = html
+            copy.insert(contentsOf: "\n" + katexAutoInjectSnippet + "\n", at: bodyRange.lowerBound)
+            return copy
+        }
+        return html + "\n" + katexAutoInjectSnippet
+    }
+
+    static func wrapHTML(for artifact: WorkspaceArtifact, rawText: String) -> String {
+        switch artifact.kind {
+        case .html:
+            return injectKaTeXIfNeeded(rawText)
+        case .svg:
+            return """
+            <!doctype html><html><head><meta charset="utf-8"><style>
+            body{margin:0;padding:16px;background:#ffffff;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box;}
+            svg{max-width:100%;height:auto;}
+            </style></head><body>\(rawText)</body></html>
+            """
+        case .mermaid:
+            let escaped = rawText
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            return """
+            <!doctype html><html><head><meta charset="utf-8">
+            <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+            <style>body{margin:0;padding:20px;font-family:-apple-system,sans-serif;background:#fff;}</style>
+            </head><body><div class="mermaid">\(escaped)</div>
+            <script>if(window.mermaid){mermaid.initialize({startOnLoad:true});}</script>
+            </body></html>
+            """
+        case .markdownDoc:
+            return renderMarkdownHTML(rawText)
+        default:
+            return rawText
+        }
+    }
+
+    static func renderMarkdownHTML(_ md: String) -> String {
+        func esc(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+             .replacingOccurrences(of: "<", with: "&lt;")
+             .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        func inlineFmt(_ s: String) -> String {
+            var out = esc(s)
+            if let boldRe = try? NSRegularExpression(pattern: #"\*\*(.+?)\*\*"#) {
+                out = boldRe.stringByReplacingMatches(in: out, range: NSRange(location: 0, length: (out as NSString).length), withTemplate: "<strong>$1</strong>")
+            }
+            if let codeRe = try? NSRegularExpression(pattern: #"`([^`]+)`"#) {
+                out = codeRe.stringByReplacingMatches(in: out, range: NSRange(location: 0, length: (out as NSString).length), withTemplate: "<code>$1</code>")
+            }
+            return out
+        }
+        var htmlLines: [String] = []
+        var inList = false
+        for rawLine in md.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty {
+                if inList { htmlLines.append("</ul>"); inList = false }
+                continue
+            }
+            if line == "---" || line == "***" {
+                if inList { htmlLines.append("</ul>"); inList = false }
+                htmlLines.append("<hr/>")
+            } else if line.hasPrefix("### ") {
+                if inList { htmlLines.append("</ul>"); inList = false }
+                htmlLines.append("<h3>\(inlineFmt(String(line.dropFirst(4))))</h3>")
+            } else if line.hasPrefix("## ") {
+                if inList { htmlLines.append("</ul>"); inList = false }
+                htmlLines.append("<h2>\(inlineFmt(String(line.dropFirst(3))))</h2>")
+            } else if line.hasPrefix("# ") {
+                if inList { htmlLines.append("</ul>"); inList = false }
+                htmlLines.append("<h1>\(inlineFmt(String(line.dropFirst(2))))</h1>")
+            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                if !inList { htmlLines.append("<ul>"); inList = true }
+                htmlLines.append("<li>\(inlineFmt(String(line.dropFirst(2))))</li>")
+            } else {
+                if inList { htmlLines.append("</ul>"); inList = false }
+                htmlLines.append("<p>\(inlineFmt(line))</p>")
+            }
+        }
+        if inList { htmlLines.append("</ul>") }
+        let body = htmlLines.joined(separator: "\n")
+        let html = """
+        <!doctype html><html><head><meta charset="utf-8"><style>
+        :root { color-scheme: light dark; }
+        body {
+            margin: 0; padding: 20px 22px;
+            font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif;
+            font-size: 14px; line-height: 1.65;
+            color: #1d1d1f; background: transparent;
+        }
+        @media (prefers-color-scheme: dark) {
+            body { color: #f5f5f7; }
+            code { background: rgba(255,255,255,0.12); }
+            hr { border-color: rgba(255,255,255,0.14); }
+        }
+        h1 { font-size: 19px; margin: 0 0 12px; padding-bottom: 8px; border-bottom: 1px solid rgba(128,128,128,0.22); }
+        h2 { font-size: 15.5px; margin: 18px 0 8px; color: #0a84ff; }
+        h3 { font-size: 14px; margin: 14px 0 6px; }
+        p { margin: 0 0 10px; }
+        ul { margin: 0 0 12px; padding-left: 20px; }
+        li { margin-bottom: 5px; }
+        code { font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; padding: 2px 5px; border-radius: 5px; background: rgba(0,0,0,0.06); }
+        hr { border: none; border-top: 1px solid rgba(128,128,128,0.22); margin: 18px 0; }
+        </style></head><body>\(body)</body></html>
+        """
+        return injectKaTeXIfNeeded(html)
+    }
+}
+
+struct HTMLPreviewWebView: NSViewRepresentable {
+    let renderKey: String
+    let htmlString: String?
+    let pdfData: Data?
+
+    final class Coordinator {
+        var lastKey: String = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let cfg = WKWebViewConfiguration()
+        let webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.setValue(false, forKey: "drawsBackground")
+        return webView
+    }
+
+    func updateNSView(_ webView: WKWebView, context: Context) {
+        guard context.coordinator.lastKey != renderKey else { return }
+        context.coordinator.lastKey = renderKey
+        if let pdf = pdfData {
+            webView.load(pdf, mimeType: "application/pdf", characterEncodingName: "utf-8", baseURL: URL(string: "about:blank")!)
+        } else if let html = htmlString {
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+    }
+}
+
+// MARK: - Domain & Metadata
+
+struct AgentInfo: Identifiable, Hashable {
+    let id: String
+    let displayName: String
+    let isCore: Bool
+    let accent: Color
+}
+
+struct MentionCandidate: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let subtitle: String
+    let insertText: String
+    let keywords: [String]
+}
+
+enum OfficeCatalog {
+    static let defaultRelayURL = ProcessInfo.processInfo.environment["AI_OFFICE_RELAY_URL"] ?? "http://localhost:8000"
+
+    static let agents: [AgentInfo] = [
+        AgentInfo(id: "muse", displayName: "뮤즈", isCore: true, accent: Color(red: 0.54, green: 0.36, blue: 0.90)),
+        AgentInfo(id: "gemini", displayName: "Gemini", isCore: true, accent: Color(red: 0.22, green: 0.48, blue: 0.95)),
+        AgentInfo(id: "claude", displayName: "Claude", isCore: true, accent: Color(red: 0.88, green: 0.44, blue: 0.24)),
+        AgentInfo(id: "antigravity", displayName: "Antigravity", isCore: true, accent: Color(red: 0.08, green: 0.62, blue: 0.78)),
+        AgentInfo(id: "pickle", displayName: "피클", isCore: false, accent: Color(red: 0.16, green: 0.66, blue: 0.42)),
+        AgentInfo(id: "rok", displayName: "록비서", isCore: false, accent: Color(red: 0.18, green: 0.54, blue: 0.86)),
+        AgentInfo(id: "click", displayName: "클릭", isCore: false, accent: Color(red: 0.85, green: 0.55, blue: 0.12)),
+        AgentInfo(id: "butjjang", displayName: "붓짱", isCore: false, accent: Color(red: 0.90, green: 0.45, blue: 0.58)),
+        AgentInfo(id: "bird", displayName: "버드", isCore: false, accent: Color(red: 0.20, green: 0.64, blue: 0.68)),
+        AgentInfo(id: "gpt", displayName: "챗지피티", isCore: false, accent: Color.secondary),
+    ]
+
+    static let coreAgents: [AgentInfo] = agents.filter { $0.isCore }
+    static let extraAgents: [AgentInfo] = agents.filter { !$0.isCore }
+    static let turnOptions: [Int] = [4, 6, 8, 12, 20, 30]
+
+    static func displayName(for source: String) -> String {
+        if source == "web" { return "대표님" }
+        if source == "nabdori" { return "납돌이" }
+        return agents.first(where: { $0.id == source })?.displayName ?? source
+    }
+
+    static func accent(for source: String) -> Color {
+        if source == "web" { return Color(red: 0.12, green: 0.22, blue: 0.52) }
+        return agents.first(where: { $0.id == source })?.accent ?? .accentColor
+    }
+}
+
+@MainActor
+enum AgentLogoStore {
+    private static var cache: [String: NSImage] = [:]
+
+    static func image(for source: String) -> NSImage? {
+        if let cached = cache[source] { return cached }
+        guard let url = Bundle.main.url(forResource: "agent-\(source)", withExtension: "png"),
+              let img = NSImage(contentsOf: url) else {
+            return nil
+        }
+        cache[source] = img
+        return img
+    }
+}
+
+struct AgentAvatarBadge: View {
+    let source: String
+    var size: CGFloat = 22
+
+    var body: some View {
+        let accent = OfficeCatalog.accent(for: source)
+        let isFullBleed = (source == "muse")
+        let img = AgentLogoStore.image(for: source)
+        ZStack {
+            if isFullBleed {
+                Circle().fill(Color.clear)
+            } else {
+                Circle().fill(accent.opacity(0.14))
+            }
+            if let img {
+                Image(nsImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: isFullBleed ? .fill : .fit)
+                    .frame(width: isFullBleed ? size : size * 0.68, height: isFullBleed ? size : size * 0.68)
+            } else {
+                Circle()
+                    .fill(accent)
+                    .frame(width: size * 0.48, height: size * 0.48)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(
+            Circle().strokeBorder(accent.opacity(0.38), lineWidth: 1.2)
+        )
+    }
+}
+
+enum OfficeMotion {
+    static let snappy = Animation.spring(response: 0.22, dampingFraction: 0.88, blendDuration: 0.04)
+    static let fast = Animation.spring(response: 0.16, dampingFraction: 0.86, blendDuration: 0.03)
+    static let gentle = Animation.spring(response: 0.26, dampingFraction: 0.90)
+}
+
+struct SnappyPressButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.95
+    var elevated: Bool = true
+
+    @ViewBuilder
+    func makeBody(configuration: Configuration) -> some View {
+        let base = configuration.label
+            .offset(y: configuration.isPressed ? 0.8 : 0.0)
+            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .brightness(configuration.isPressed ? -0.03 : 0.0)
+        if elevated {
+            base
+                .shadow(
+                    color: Color.black.opacity(configuration.isPressed ? 0.04 : 0.10),
+                    radius: configuration.isPressed ? 1 : 3,
+                    x: 0,
+                    y: configuration.isPressed ? 0.5 : 1.5
+                )
+                .animation(OfficeMotion.fast, value: configuration.isPressed)
+        } else {
+            base
+                .animation(OfficeMotion.fast, value: configuration.isPressed)
+        }
+    }
+}
+
+// MARK: - API Models (Resilient Decoding)
+
+struct FlexibleStringList: Codable, Hashable {
+    let values: [String]
+
+    init(_ values: [String] = []) {
+        self.values = values
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let arr = try? container.decode([String].self) {
+            self.values = arr
+        } else if let dict = try? container.decode([String: String].self) {
+            self.values = dict.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }
+        } else if let str = try? container.decode(String.self), !str.isEmpty {
+            self.values = [str]
+        } else {
+            self.values = []
+        }
+    }
+}
+
+struct FlexibleApproval: Codable, Hashable {
+    let text: String?
+    let needed: Bool
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let b = try? container.decode(Bool.self) {
+            self.needed = b
+            self.text = b ? "필요" : nil
+        } else if let s = try? container.decode(String.self) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.needed = !trimmed.isEmpty && trimmed.lowercased() != "false" && trimmed != "불필요"
+            self.text = self.needed ? trimmed : nil
+        } else {
+            self.needed = false
+            self.text = nil
+        }
+    }
+}
+
+struct ReplyQuote: Codable, Hashable {
+    let name: String?
+    let text: String?
+}
+
+struct AttachmentMeta: Codable, Hashable, Identifiable {
+    let id: String
+    let filename: String?
+    let kind: String?
+    let url: String?
+    let size: Int?
+}
+
+struct ConclusionData: Codable, Hashable {
+    let decided: [String]?
+    let held: [String]?
+    let owners: FlexibleStringList?
+    let approval_needed: FlexibleApproval?
+}
+
+struct ChatItem: Codable, Hashable, Identifiable {
+    let id: String
+    let seq: Int?
+    let source: String
+    let kind: String?
+    let status: String?
+    let message: String?
+    let reply: String?
+    let passed: Bool?
+    let mode: String?
+    let created_at: String?
+    let replied_at: String?
+    let acked: Bool?
+    let meeting_id: String?
+    let turn_index: Int?
+    let meeting_turns: Int?
+    let reply_to: String?
+    let reply_quote: ReplyQuote?
+    let agenda_id: String?
+    let attachments: [AttachmentMeta]?
+    let conclusion: ConclusionData?
+}
+
+struct ActiveMeeting: Codable, Hashable, Identifiable {
+    var id: String { meeting_id }
+    let meeting_id: String
+    let topic: String?
+    let participants: [String]?
+    let mode: String?
+    let meeting_turns: Int?
+    let speech_count: Int?
+    let claim_queue: [String]?
+    let mentioned: [String]?
+    let ended: Bool?
+}
+
+struct AgendaItem: Codable, Hashable, Identifiable {
+    let id: String
+    let title: String
+    let status: String
+    let created_at: String?
+}
+
+struct ChatSession: Codable, Hashable, Identifiable {
+    let id: String
+    let title: String
+    let created_at: String?
+    let updated_at: String?
+    let message_count: Int?
+}
+
+struct SessionMutationResponse: Codable {
+    let ok: Bool?
+    let session: ChatSession?
+    let sessions: [ChatSession]?
+    let reset_only: Bool?
+    let next_session_id: String?
+}
+
+struct FeedResponse: Codable {
+    let items: [ChatItem]?
+    let active_meetings: [ActiveMeeting]?
+    let agendas: [AgendaItem]?
+    let sessions: [ChatSession]?
+    let local_exec: String?
+    let deleted_artifacts: [String]?
+}
+
+struct UploadResponse: Codable {
+    let id: String
+    let filename: String?
+    let kind: String?
+    let size: Int?
+}
+
+// MARK: - Date Formatting
+
+enum TimeHelper {
+    private static let isoWithFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoBasic: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let dayKeyFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ko_KR")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let dayDividerFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ko_KR")
+        f.dateFormat = "yyyy년 M월 d일 (E)"
+        return f
+    }()
+
+    private static let shortTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ko_KR")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let fullTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ko_KR")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    static func parse(_ iso: String?) -> Date? {
+        guard let iso = iso, !iso.isEmpty else { return nil }
+        if let d = isoWithFrac.date(from: iso) { return d }
+        if let d = isoBasic.date(from: iso) { return d }
+        return nil
+    }
+
+    static func dayKey(_ iso: String?) -> String {
+        guard let d = parse(iso) else { return "" }
+        return dayKeyFormatter.string(from: d)
+    }
+
+    static func dayDivider(_ iso: String?) -> String {
+        guard let d = parse(iso) else { return "" }
+        return dayDividerFormatter.string(from: d)
+    }
+
+    static func shortTime(_ iso: String?) -> String {
+        guard let d = parse(iso) else { return "" }
+        return shortTimeFormatter.string(from: d)
+    }
+
+    static func fullTime(_ iso: String?) -> String {
+        guard let d = parse(iso) else { return "" }
+        return fullTimeFormatter.string(from: d)
+    }
+
+    static func bubbleTimeLabel(item: ChatItem, isPending: Bool) -> (label: String, tooltip: String) {
+        let created = shortTime(item.created_at)
+        let replied = shortTime(item.replied_at)
+        if item.source == "web" {
+            return (
+                created.isEmpty ? "" : "보냄 \(created)",
+                item.created_at == nil ? "" : "보낸 시각: \(fullTime(item.created_at))"
+            )
+        }
+        if isPending {
+            return (
+                created.isEmpty ? "" : "시작 \(created)",
+                item.created_at == nil ? "" : "작업 시작(요청): \(fullTime(item.created_at))"
+            )
+        }
+        if !created.isEmpty && !replied.isEmpty && created != replied {
+            return (
+                "시작 \(created) → 완료 \(replied)",
+                "시작: \(fullTime(item.created_at)) / 완료: \(fullTime(item.replied_at))"
+            )
+        }
+        let doneIso = item.replied_at ?? item.created_at
+        let doneShort = !replied.isEmpty ? replied : created
+        return (doneShort, doneIso == nil ? "" : "시각: \(fullTime(doneIso))")
+    }
+}
+
+// MARK: - Store & Networking
+
+struct ReplyDraft: Equatable {
+    let id: String
+    let senderName: String
+    let preview: String
+}
+
+struct PendingAttachment: Identifiable, Equatable {
+    let id: String
+    let filename: String
+}
+
+enum ChatMode: String {
+    case meeting = "meeting"
+    case oneOnOne = "one-on-one"
+}
+
+enum DiscussionMode: String {
+    case free = "free"
+    case round = "round"
+}
+
+enum NotifyMode: String, CaseIterable, Identifiable {
+    case all = "all"
+    case museOnly = "muse"
+    case off = "off"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .all: return "개별 알림"
+        case .museOnly: return "뮤즈만"
+        case .off: return "끄기"
+        }
+    }
+}
+
+enum LocalExecMode: String, CaseIterable, Identifiable {
+    case off = "off"
+    case approve = "approve"
+    case allow = "allow"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .off: return "대화 전용"
+        case .approve: return "승인 후 실행"
+        case .allow: return "바로 허용"
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .off: return "파일 다운로드·편집 등 로컬 실행을 끕니다."
+        case .approve: return "영상·파일 편집 요청 시 승인 버튼을 눌러 바로 실행합니다."
+        case .allow: return "격리 폴더 내 영상·파일 편집/생성을 확인 없이 바로 실행합니다 (결제·메일·키 차단)."
+        }
+    }
+}
+
+enum OfficeThemePreset: String, CaseIterable, Identifiable {
+    case apple = "apple"
+    case warm = "warm"
+    case linear = "linear"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .apple: return "Apple 기본"
+        case .warm: return "Claude 웜"
+        case .linear: return "Linear 정밀"
+        }
+    }
+
+    func canvasBackground(_ scheme: ColorScheme) -> Color {
+        switch self {
+        case .apple:
+            return Color(nsColor: .textBackgroundColor)
+        case .warm:
+            return scheme == .dark
+                ? Color(red: 0.094, green: 0.090, blue: 0.082)
+                : Color(red: 0.980, green: 0.976, blue: 0.961)
+        case .linear:
+            return scheme == .dark
+                ? Color(red: 0.043, green: 0.047, blue: 0.055)
+                : Color(red: 1.0, green: 1.0, blue: 1.0)
+        }
+    }
+
+    func sidebarBackground(_ scheme: ColorScheme) -> Color {
+        switch self {
+        case .apple:
+            return Color(nsColor: .controlBackgroundColor)
+        case .warm:
+            return scheme == .dark
+                ? Color(red: 0.122, green: 0.118, blue: 0.106)
+                : Color(red: 0.961, green: 0.941, blue: 0.910)
+        case .linear:
+            return scheme == .dark
+                ? Color(red: 0.059, green: 0.063, blue: 0.067)
+                : Color(red: 0.961, green: 0.965, blue: 0.965)
+        }
+    }
+
+    func chromeBackground(_ scheme: ColorScheme) -> Color {
+        switch self {
+        case .apple:
+            return Color(nsColor: .windowBackgroundColor)
+        case .warm:
+            return scheme == .dark
+                ? Color(red: 0.114, green: 0.110, blue: 0.098)
+                : Color(red: 0.953, green: 0.929, blue: 0.890)
+        case .linear:
+            return scheme == .dark
+                ? Color(red: 0.059, green: 0.063, blue: 0.067)
+                : Color(red: 0.961, green: 0.965, blue: 0.965)
+        }
+    }
+
+    func accentColor(_ scheme: ColorScheme) -> Color {
+        switch self {
+        case .apple:
+            return Color.accentColor
+        case .warm:
+            return scheme == .dark
+                ? Color(red: 0.851, green: 0.537, blue: 0.424)
+                : Color(red: 0.800, green: 0.471, blue: 0.361)
+        case .linear:
+            return scheme == .dark
+                ? Color(red: 0.510, green: 0.561, blue: 1.0)
+                : Color(red: 0.369, green: 0.416, blue: 0.824)
+        }
+    }
+}
+
+@MainActor
+final class OfficeStore: ObservableObject {
+    @Published var items: [ChatItem] = []
+    @Published var activeMeetings: [ActiveMeeting] = []
+    @Published var agendas: [AgendaItem] = []
+    @Published var sessions: [ChatSession] = [
+        ChatSession(id: "default", title: "기본 회의실", created_at: nil, updated_at: nil, message_count: 0)
+    ]
+    @Published var currentSessionID: String = UserDefaults.standard.string(forKey: "ai_office_session_id") ?? "default"
+    @Published var showSessions: Bool = true
+    @Published var showRenameSession: Bool = false
+    @Published var renameSessionID: String = ""
+    @Published var renameSessionTitle: String = ""
+    @Published var showDeleteSessionConfirm: Bool = false
+    @Published var deleteSessionTarget: ChatSession? = nil
+
+    @Published var selectedParticipants: Set<String> = ["muse", "gemini", "claude", "antigravity"]
+    @Published var chatMode: ChatMode = .meeting
+    @Published var oneOnOneTarget: String = "muse"
+    @Published var discussionMode: DiscussionMode = .free
+    @Published var meetingTurns: Int = 20
+    @Published var selectedAgendaID: String? = nil
+    @Published var scrollToBottomNonce: Int = 0
+    @Published var hasLoadedFeedOnce: Bool = false
+    @Published var optimisticUserMessage: String? = nil
+    let composerState = ComposerDraftState()
+
+    @Published var replyTarget: ReplyDraft? = nil
+    @Published var pendingAttachments: [PendingAttachment] = []
+    @Published var newAgendaTitle: String = ""
+
+    @Published var statusBanner: String = ""
+    @Published var errorMessage: String? = nil
+    @Published var isSending: Bool = false
+    @Published var isCancellingPending: Bool = false
+    @Published var isPollingNow: Bool = false
+    @Published var isArchiving: Bool = false
+    @Published var needsAPIKey: Bool = false
+    @Published var apiKeyInput: String = ""
+    @Published var showSettings: Bool = false
+    @Published var showAgentConnectSheet: Bool = false
+    @Published var connectAgentID: String = "gpt"
+    @Published var localAuthStatus: [String: String] = [:]
+    @Published var showAgendas: Bool = false
+    @Published var isDropTarget: Bool = false
+    @Published var showExtraParticipants: Bool = false
+    @Published var showExtraOneOnOne: Bool = false
+    @Published var showWorkspace: Bool = true
+    @Published var workspaceTab: WorkspaceTab = .preview
+    @Published var selectedArtifactID: String? = nil
+    @Published var dismissedArtifactIDs: Set<String> = []
+    @Published var permanentlyDeletedArtifactIDs: Set<String> = []
+    @Published var isDeletingArtifactID: String? = nil
+    @Published var isBulkDeletingArtifacts: Bool = false
+    @Published var previewAttachmentData: Data? = nil
+    @Published var previewAttachmentID: String? = nil
+    @Published var isLoadingPreview: Bool = false
+
+    // Code Bridge Quick Bar (비서 구분 없이 승인 후 작업 / [작업] 즉시 선택)
+    @Published var bridgeWorkMode: Bool = UserDefaults.standard.bool(forKey: "ai_office_bridge_work_mode")
+    @Published var bridgeSelectedRepo: String = ""
+    @Published var localRepos: [String] = []
+    @Published var themePreset: OfficeThemePreset = OfficeThemePreset(
+        rawValue: UserDefaults.standard.string(forKey: "ai_office_theme_preset") ?? "apple"
+    ) ?? .apple
+    @Published var notifyMode: NotifyMode = NotifyMode(
+        rawValue: UserDefaults.standard.string(forKey: "ai_office_notify_mode") ?? "all"
+    ) ?? .all
+    @Published var localExecMode: LocalExecMode = LocalExecMode(
+        rawValue: UserDefaults.standard.string(forKey: "ai_office_local_exec_mode") ?? "approve"
+    ) ?? .approve
+    @Published var availableUpdate: MacReleaseInfo? = nil
+    @Published var isCheckingUpdate: Bool = false
+    @Published var isUpdatingApp: Bool = false
+    @Published var updateStatusText: String = ""
+    @Published var dismissedUpdateVersion: String = ""
+    @Published var isAdminAccount: Bool = false
+    @Published var invitedRooms: [AdminRoomItem] = []
+    @Published var inviteEmailDraft: String = ""
+    @Published var isCreatingInvite: Bool = false
+    @Published var inviteHint: String = ""
+    @Published var lastInviteGuideText: String = ""
+    @Published var buildNotesDraft: String = ""
+    @Published var skillCatalog: [RoomSkillItem] = []
+    @Published var installedSkills: [RoomSkillItem] = []
+    @Published var skillGitHubDraft: String = ""
+    @Published var isMutatingSkill: Bool = false
+    @Published var skillStatusHint: String = ""
+    private var notifiedItemIDs: Set<String> = []
+    private var hasHydratedNotifications: Bool = false
+
+    let relayURL: String
+    private var apiKey: String = ""
+    private let relayAuth: RelayAuth
+    private let session: URLSession
+    private var pollTask: Task<Void, Never>? = nil
+    private var sseTask: Task<Void, Never>? = nil
+    private var updateCheckTask: Task<Void, Never>? = nil
+    private var sseConnected: Bool = false
+    private var lastFeedETag: String? = nil
+    private var cachedAllArtifacts: [WorkspaceArtifact] = []
+    private var cachedCodeArtifactsByItemID: [String: [WorkspaceArtifact]] = [:]
+    private var cachedCleanedTextByItemID: [String: String] = [:]
+    private(set) var cachedFeedRows: [FeedRowModel] = []
+    private(set) var cachedPendingItems: [ChatItem] = []
+    private(set) var cachedFeedBottomKey: String = "" 
+    private let attachmentCache: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.countLimit = 60
+        c.totalCostLimit = 32 * 1024 * 1024
+        return c
+    }()
+
+    var activeMeeting: ActiveMeeting? { activeMeetings.last }
+    var lastItemID: String { items.last?.id ?? "" }
+
+    var artifacts: [WorkspaceArtifact] {
+        cachedAllArtifacts.filter { art in
+            !dismissedArtifactIDs.contains(art.id) && !permanentlyDeletedArtifactIDs.contains(art.id)
+        }
+    }
+
+    func permanentlyDeleteArtifact(_ art: WorkspaceArtifact) async {
+        await permanentlyDeleteArtifacts([art])
+    }
+
+    func permanentlyDeleteArtifacts(_ targets: [WorkspaceArtifact]) async {
+        guard !targets.isEmpty, isDeletingArtifactID == nil, !isBulkDeletingArtifacts else { return }
+        isBulkDeletingArtifacts = true
+        if targets.count == 1 {
+            isDeletingArtifactID = targets[0].id
+        }
+        defer {
+            isDeletingArtifactID = nil
+            isBulkDeletingArtifacts = false
+        }
+        var succeeded = 0
+        var lastErr: String? = nil
+        for art in targets {
+            do {
+                if let path = art.attachmentPath,
+                   let attID = path.split(separator: "/").last.map(String.init),
+                   !attID.isEmpty {
+                    let req = try makeRequest(path: "/api/chat/attachment/\(attID)", method: "DELETE")
+                    _ = try await performData(req)
+                } else {
+                    let req = try makeRequest(
+                        path: "/api/chat/artifact/delete",
+                        method: "POST",
+                        jsonBody: ["artifact_id": art.id]
+                    )
+                    _ = try await performData(req)
+                }
+                permanentlyDeletedArtifactIDs.insert(art.id)
+                if selectedArtifactID == art.id {
+                    selectedArtifactID = nil
+                }
+                succeeded += 1
+            } catch {
+                lastErr = error.localizedDescription
+            }
+        }
+        if succeeded > 0 {
+            lastFeedETag = nil
+            if targets.count == 1 {
+                showBanner("'\(targets[0].filename)'을(를) 완전히 삭제했습니다.")
+            } else if lastErr == nil {
+                showBanner("선택한 파일 \(succeeded)개를 완전히 삭제했습니다.")
+            } else {
+                showBanner("\(succeeded)개 삭제 완료 (일부 실패: \(lastErr ?? ""))")
+            }
+            await refreshFeed()
+        } else if let lastErr {
+            errorMessage = "파일 삭제 실패: \(lastErr)"
+        }
+    }
+
+    func codeArtifacts(for item: ChatItem) -> [WorkspaceArtifact] {
+        cachedCodeArtifactsByItemID[item.id] ?? []
+    }
+
+    func attachmentArtifact(itemID: String, attachmentID: String) -> WorkspaceArtifact? {
+        let targetID = "att-\(itemID)-\(attachmentID)"
+        return cachedAllArtifacts.first(where: { art in art.id == targetID })
+    }
+
+    func cleanedText(for item: ChatItem, rawBody: String) -> String {
+        let original = (item.source == "web") ? (item.message ?? "") : (item.reply ?? "")
+        if original.isEmpty && !rawBody.isEmpty {
+            return rawBody
+        }
+        if let cached = cachedCleanedTextByItemID[item.id] {
+            return cached
+        }
+        return rawBody
+    }
+
+    private func rebuildArtifactCaches(for items: [ChatItem]) {
+        cachedAllArtifacts = ArtifactExtractor.extract(from: items, includeDocs: false)
+        var byID: [String: [WorkspaceArtifact]] = [:]
+        var cleaned: [String: String] = [:]
+        for item in items {
+            let raw = (item.source == "web") ? (item.message ?? "") : (item.reply ?? "")
+            if raw.contains("```") {
+                let extracted = ArtifactExtractor.extract(from: [item], includeDocs: false)
+                let inlineOnly = extracted.filter { art in art.inlineContent != nil }
+                if !inlineOnly.isEmpty {
+                    byID[item.id] = inlineOnly
+                }
+                cleaned[item.id] = ArtifactExtractor.stripVisualBlocks(from: raw)
+            } else {
+                cleaned[item.id] = raw
+            }
+        }
+        cachedCodeArtifactsByItemID = byID
+        cachedCleanedTextByItemID = cleaned
+
+        var seenPending = Set<String>()
+        var nextPending: [ChatItem] = []
+        var nextRows: [FeedRowModel] = []
+        nextRows.reserveCapacity(items.count)
+        var prevDayKey = ""
+        for item in items {
+            let isPendingOnly = (
+                item.source != "web"
+                && item.status == "pending"
+                && (item.reply ?? "").isEmpty
+                && (item.attachments ?? []).isEmpty
+            )
+            if isPendingOnly {
+                if !seenPending.contains(item.source) {
+                    seenPending.insert(item.source)
+                    nextPending.append(item)
+                }
+                continue
+            }
+            let refIso = item.replied_at ?? item.created_at
+            let curKey = TimeHelper.dayKey(refIso)
+            let headerISO: String? = (!curKey.isEmpty && curKey != prevDayKey) ? refIso : nil
+            if !curKey.isEmpty { prevDayKey = curKey }
+            nextRows.append(FeedRowModel(id: item.id, item: item, dayHeaderISO: headerISO))
+        }
+        cachedPendingItems = nextPending
+        cachedFeedRows = nextRows
+        let lastRow = nextRows.last?.item
+        cachedFeedBottomKey = "\(nextRows.count)|\(lastRow?.id ?? "")|\(lastRow?.reply?.count ?? 0)|\(lastRow?.status ?? "")|\(nextPending.count)"
+    }
+
+    var selectedArtifact: WorkspaceArtifact? {
+        let list = artifacts
+        if let sid = selectedArtifactID, let found = list.first(where: { art in art.id == sid }) {
+            return found
+        }
+        return list.first
+    }
+
+    func dismissArtifact(_ art: WorkspaceArtifact) {
+        withAnimation(OfficeMotion.fast) {
+            dismissedArtifactIDs.insert(art.id)
+            if selectedArtifactID == art.id {
+                selectedArtifactID = nil
+            }
+        }
+    }
+
+    func selectArtifact(_ art: WorkspaceArtifact) {
+        withAnimation(OfficeMotion.snappy) {
+            dismissedArtifactIDs.remove(art.id)
+            selectedArtifactID = art.id
+            workspaceTab = .preview
+            showWorkspace = true
+        }
+        if let path = art.attachmentPath, previewAttachmentID != art.id {
+            previewAttachmentData = nil
+            previewAttachmentID = art.id
+            isLoadingPreview = true
+            Task { [weak self] in
+                guard let self else { return }
+                let data = await self.fetchAttachmentData(path: path)
+                if self.previewAttachmentID == art.id {
+                    self.previewAttachmentData = data
+                    self.isLoadingPreview = false
+                }
+            }
+        }
+    }
+
+    func ensureSelectedAttachmentLoaded() {
+        guard let art = selectedArtifact, let path = art.attachmentPath else { return }
+        if previewAttachmentID == art.id && (previewAttachmentData != nil || isLoadingPreview) {
+            return
+        }
+        previewAttachmentData = nil
+        previewAttachmentID = art.id
+        isLoadingPreview = true
+        Task { [weak self] in
+            guard let self else { return }
+            let data = await self.fetchAttachmentData(path: path)
+            if self.previewAttachmentID == art.id {
+                self.previewAttachmentData = data
+                self.isLoadingPreview = false
+            }
+        }
+    }
+
+    func downloadArtifact(_ art: WorkspaceArtifact) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = art.filename
+        panel.canCreateDirectories = true
+        panel.begin { [weak self] response in
+            guard response == .OK, let destURL = panel.url, let self else { return }
+            Task { @MainActor in
+                do {
+                    if let inline = art.inlineContent {
+                        let payloadText = (art.kind == .markdownDoc)
+                            ? ArtifactExtractor.wrapHTML(for: art, rawText: inline)
+                            : inline
+                        let data = Data(payloadText.utf8)
+                        try data.write(to: destURL, options: .atomic)
+                        self.showBanner("저장 완료: \(destURL.lastPathComponent)")
+                    } else if let path = art.attachmentPath {
+                        let data: Data?
+                        if self.previewAttachmentID == art.id, let cached = self.previewAttachmentData {
+                            data = cached
+                        } else {
+                            data = await self.fetchAttachmentData(path: path)
+                        }
+                        if let data {
+                            try data.write(to: destURL, options: .atomic)
+                            self.showBanner("다운로드 완료: \(destURL.lastPathComponent)")
+                        } else {
+                            self.errorMessage = "파일 데이터를 불러오지 못했습니다."
+                        }
+                    }
+                } catch {
+                    self.errorMessage = "저장 실패: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func openArtifactInBrowser(_ art: WorkspaceArtifact) {
+        guard let inline = art.inlineContent else {
+            if let path = art.attachmentPath, let url = attachmentFullURL(path) {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        let html = ArtifactExtractor.wrapHTML(for: art, rawText: inline)
+        let safeName = art.filename.replacingOccurrences(of: "/", with: "_")
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ai-office-\(safeName).html")
+        do {
+            try html.write(to: tmp, atomically: true, encoding: .utf8)
+            NSWorkspace.shared.open(tmp)
+        } catch {
+            errorMessage = "브라우저 열기 실패: \(error.localizedDescription)"
+        }
+    }
+
+    func copyArtifactContent(_ art: WorkspaceArtifact) {
+        if let inline = art.inlineContent {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(inline, forType: .string)
+            showBanner("내용을 클립보드에 복사했습니다.")
+        }
+    }
+
+    func downloadAllArtifactsAsZip() {
+        let list = artifacts
+        guard !list.isEmpty else { return }
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "AI비서실-결과물-\(df.string(from: Date())).zip"
+        panel.canCreateDirectories = true
+        panel.begin { [weak self] response in
+            guard response == .OK, let destURL = panel.url, let self else { return }
+            Task { @MainActor in
+                let tmpDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ai-office-zip-\(UUID().uuidString)")
+                do {
+                    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                    var usedNames = Set<String>()
+                    for art in list {
+                        var fname = art.filename.replacingOccurrences(of: "/", with: "_")
+                        if usedNames.contains(fname) {
+                            fname = "\(usedNames.count + 1)-\(fname)"
+                        }
+                        usedNames.insert(fname)
+                        let fileURL = tmpDir.appendingPathComponent(fname)
+                        if let inline = art.inlineContent {
+                            let content = (art.kind == .markdownDoc)
+                                ? ArtifactExtractor.wrapHTML(for: art, rawText: inline)
+                                : inline
+                            try Data(content.utf8).write(to: fileURL, options: .atomic)
+                        } else if let path = art.attachmentPath, let data = await self.fetchAttachmentData(path: path) {
+                            try data.write(to: fileURL, options: .atomic)
+                        }
+                    }
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+                    proc.currentDirectoryURL = tmpDir
+                    proc.arguments = ["-rq", destURL.path, "."]
+                    try proc.run()
+                    proc.waitUntilExit()
+                    try? FileManager.default.removeItem(at: tmpDir)
+                    if proc.terminationStatus == 0 {
+                        self.showBanner("ZIP 압축 저장 완료: \(destURL.lastPathComponent)")
+                    } else {
+                        self.errorMessage = "ZIP 생성 실패 (코드 \(proc.terminationStatus))"
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: tmpDir)
+                    self.errorMessage = "ZIP 저장 실패: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func inspectZipListing(_ data: Data) -> String {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ai-office-inspect-\(UUID().uuidString).zip")
+        do {
+            try data.write(to: tmp, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            proc.arguments = ["-l", tmp.path]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return out.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return "ZIP 목록을 읽을 수 없습니다."
+        }
+    }
+
+    var pendingItems: [ChatItem] { cachedPendingItems }
+    var feedRows: [FeedRowModel] { cachedFeedRows }
+    var feedBottomKey: String { cachedFeedBottomKey }
+    var completedItems: [ChatItem] { cachedFeedRows.map { $0.item } }
+
+    private static var keyFileURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/ai-office/api_key")
+    }
+
+    private static var toolsDirURL: URL {
+        let envDir = ProcessInfo.processInfo.environment["AI_OFFICE_TOOLS_DIR"]
+        if let envDir, !envDir.isEmpty {
+            return URL(fileURLWithPath: envDir)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("ai-office/worker")
+    }
+
+    init() {
+        let envURL = ProcessInfo.processInfo.environment["AI_OFFICE_RELAY_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.relayURL = (envURL?.isEmpty == false ? envURL! : OfficeCatalog.defaultRelayURL)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        self.relayAuth = RelayAuth(relayURL: relayURL)
+        self.session = relayAuth.makeSession()
+        if let saved = UserDefaults.standard.stringArray(forKey: "ai_office_selected_participants"), !saved.isEmpty {
+            self.selectedParticipants = Set(saved)
+        }
+        loadSavedAPIKey()
+        refreshLocalBridgeState()
+        refreshLocalAgentAuthStatus()
+    }
+
+    var activeDisplayAgents: [AgentInfo] {
+        var activeIDs: Set<String> = []
+        if chatMode == .oneOnOne {
+            activeIDs.insert(oneOnOneTarget)
+        } else if selectedParticipants.isEmpty {
+            for a in OfficeCatalog.coreAgents { activeIDs.insert(a.id) }
+        } else {
+            activeIDs.formUnion(selectedParticipants)
+        }
+        for item in pendingItems where item.source != "web" {
+            activeIDs.insert(item.source)
+        }
+        return OfficeCatalog.agents.filter { activeIDs.contains($0.id) }
+    }
+
+    func toggleParticipant(_ id: String) {
+        if selectedParticipants.contains(id) {
+            selectedParticipants.remove(id)
+        } else {
+            selectedParticipants.insert(id)
+        }
+        let ordered = OfficeCatalog.agents.map { $0.id }.filter { selectedParticipants.contains($0) }
+        UserDefaults.standard.set(ordered, forKey: "ai_office_selected_participants")
+    }
+
+    func insertMention(for agentID: String) {
+        let cand = ComposerDraftState.allMentionCandidates.first(where: { $0.id == agentID })
+        let tag = cand?.insertText ?? "@\(OfficeCatalog.displayName(for: agentID)) "
+        let cur = composerState.draft
+        let prefix = cur.isEmpty || cur.hasSuffix(" ") || cur.hasSuffix("\n") ? "" : " "
+        composerState.draft += "\(prefix)\(tag)"
+    }
+
+    func isAgentConnected(_ agentID: String) -> Bool {
+        if let st = localAuthStatus[agentID], !st.isEmpty { return true }
+        return items.contains(where: { $0.source == agentID && !($0.reply ?? "").isEmpty })
+    }
+
+    func openAgentConnect(for agentID: String) {
+        connectAgentID = agentID
+        refreshLocalAgentAuthStatus()
+        showAgentConnectSheet = true
+    }
+
+    private static var aiOfficeConfigDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/ai-office")
+    }
+
+    private static var agentProfilesFileURL: URL {
+        aiOfficeConfigDir.appendingPathComponent("agent_profiles.json")
+    }
+
+    func findLocalBinary(_ name: String) -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let dirs = [
+            "\(home)/.local/bin",
+            "\(home)/.npm-global/bin",
+            "\(home)/.antigravity/antigravity/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+        ]
+        let fm = FileManager.default
+        for d in dirs {
+            let full = "\(d)/\(name)"
+            if fm.isExecutableFile(atPath: full) { return full }
+        }
+        return nil
+    }
+
+    private func hasNonEmptyKeyFile(_ filename: String) -> Bool {
+        let url = Self.aiOfficeConfigDir.appendingPathComponent(filename)
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return false }
+        return raw.split(separator: "\n").contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    }
+
+    func refreshLocalAgentAuthStatus() {
+        var map: [String: String] = [:]
+        if findLocalBinary("claude") != nil { map["claude"] = "로컬 CLI 감지됨" }
+        if findLocalBinary("agy") != nil { map["antigravity"] = "로컬 CLI 감지됨" }
+        if hasNonEmptyKeyFile("gemini_api_key") {
+            map["gemini"] = "API 키 저장됨"
+        } else if findLocalBinary("gemini") != nil {
+            map["gemini"] = "로컬 CLI 감지됨"
+        }
+        if hasNonEmptyKeyFile("openai_api_key") {
+            map["gpt"] = "API 키 저장됨"
+        } else if findLocalBinary("codex") != nil {
+            map["gpt"] = "Codex CLI 감지됨"
+        }
+        if let data = try? Data(contentsOf: Self.agentProfilesFileURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
+            for (agentID, prof) in obj {
+                let mode = (prof["mode"] as? String ?? "").lowercased()
+                let label = (prof["provider_label"] as? String ?? mode)
+                let key = (prof["api_key"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !mode.isEmpty && mode != "relay_only" && (!key.isEmpty || mode == "codex" || mode == "claude" || mode == "agy") {
+                    map[agentID] = "연결됨 (\(label))"
+                }
+            }
+        }
+        localAuthStatus = map
+    }
+
+    func saveAgentAPIProfile(agentID: String, mode: String, providerLabel: String, baseURL: String, model: String, apiKey: String) {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return }
+        let fm = FileManager.default
+        let dir = Self.aiOfficeConfigDir
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
+        if agentID == "gemini" && mode == "gemini_api" {
+            let fileURL = dir.appendingPathComponent("gemini_api_key")
+            try? (trimmedKey + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        } else if agentID == "gpt" && mode == "openai_api" && baseURL.trimmingCharacters(in: .whitespacesAndNewlines) == "https://api.openai.com/v1" {
+            let fileURL = dir.appendingPathComponent("openai_api_key")
+            try? (trimmedKey + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        } else {
+            let fileURL = Self.agentProfilesFileURL
+            var existing: [String: [String: Any]] = [:]
+            if let data = try? Data(contentsOf: fileURL),
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
+                existing = parsed
+            }
+            existing[agentID] = [
+                "mode": mode,
+                "provider_label": providerLabel,
+                "base_url": baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
+                "api_key": trimmedKey,
+            ]
+            if let outData = try? JSONSerialization.data(withJSONObject: existing, options: [.prettyPrinted, .sortedKeys]) {
+                try? outData.write(to: fileURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            }
+        }
+        refreshLocalAgentAuthStatus()
+        showBanner("\(OfficeCatalog.displayName(for: agentID)) API 키를 안전하게 저장했습니다 (chmod 600)")
+    }
+
+    func disconnectAgentProfile(agentID: String) {
+        let fm = FileManager.default
+        let dir = Self.aiOfficeConfigDir
+        if agentID == "gemini" {
+            try? fm.removeItem(at: dir.appendingPathComponent("gemini_api_key"))
+        } else if agentID == "gpt" {
+            try? fm.removeItem(at: dir.appendingPathComponent("openai_api_key"))
+        }
+        let fileURL = Self.agentProfilesFileURL
+        if let data = try? Data(contentsOf: fileURL),
+           var parsed = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
+            parsed.removeValue(forKey: agentID)
+            if let outData = try? JSONSerialization.data(withJSONObject: parsed, options: [.prettyPrinted, .sortedKeys]) {
+                try? outData.write(to: fileURL, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            }
+        }
+        refreshLocalAgentAuthStatus()
+        showBanner("\(OfficeCatalog.displayName(for: agentID)) 저장된 API 연결을 해제했습니다")
+    }
+
+    func launchTerminalLogin(command: String) {
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "tell application \"Terminal\"\nactivate\ndo script \"\(escaped)\"\nend tell"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        try? proc.run()
+        showBanner("터미널 로그인 창을 열었습니다")
+    }
+
+    func refreshLocalBridgeState() {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        var roots: [URL] = []
+        if let envDirs = ProcessInfo.processInfo.environment["AI_OFFICE_REPOS_DIR"], !envDirs.isEmpty {
+            for raw in envDirs.split(separator: ":") {
+                let expanded = NSString(string: String(raw)).expandingTildeInPath
+                roots.append(URL(fileURLWithPath: expanded))
+            }
+        } else {
+            roots = [
+                home.appendingPathComponent("Jinchaejapchae"),
+                home.appendingPathComponent("Projects"),
+                home.appendingPathComponent("projects"),
+                home.appendingPathComponent("GitHub"),
+                home.appendingPathComponent("github"),
+                home.appendingPathComponent("repos"),
+                home.appendingPathComponent("Repos"),
+                home.appendingPathComponent("dev"),
+                home.appendingPathComponent("code"),
+                home.appendingPathComponent("workspace"),
+                home.appendingPathComponent("Documents/GitHub"),
+                home.appendingPathComponent("Documents"),
+                home,
+            ]
+        }
+
+        var foundSet: Set<String> = []
+        for root in roots {
+            if fm.fileExists(atPath: root.appendingPathComponent(".git").path) {
+                foundSet.insert(root.lastPathComponent)
+            }
+            guard let children = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for child in children {
+                if fm.fileExists(atPath: child.appendingPathComponent(".git").path) {
+                    foundSet.insert(child.lastPathComponent)
+                }
+            }
+        }
+        let sortedRepos = Array(foundSet).sorted { a, b in
+            a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }
+        self.localRepos = sortedRepos
+        if self.bridgeSelectedRepo.isEmpty, let first = sortedRepos.first {
+            self.bridgeSelectedRepo = first
+        }
+    }
+
+    func setThemePreset(_ preset: OfficeThemePreset) {
+        themePreset = preset
+        UserDefaults.standard.set(preset.rawValue, forKey: "ai_office_theme_preset")
+    }
+
+    func setBridgeWorkMode(_ workMode: Bool) {
+        bridgeWorkMode = workMode
+        UserDefaults.standard.set(workMode, forKey: "ai_office_bridge_work_mode")
+    }
+
+    func applyCodeBridgePrefix(repo overrideRepo: String? = nil) {
+        let targetRepo = (overrideRepo ?? bridgeSelectedRepo).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let overrideRepo, !overrideRepo.isEmpty {
+            bridgeSelectedRepo = overrideRepo
+        }
+        var prefixParts: [String] = []
+        if bridgeWorkMode {
+            prefixParts.append("[작업]")
+        }
+        if !targetRepo.isEmpty {
+            prefixParts.append(targetRepo)
+        }
+        let tag = prefixParts.isEmpty ? "" : (prefixParts.joined(separator: " ") + " ")
+
+        var remainder = composerState.draft.trimmingCharacters(in: .whitespaces)
+        var existingMention = ""
+        if let mRe = try? NSRegularExpression(pattern: #"^(@\S+)\s*"#, options: []) {
+            let ns = remainder as NSString
+            if let m = mRe.firstMatch(in: remainder, range: NSRange(location: 0, length: ns.length)),
+               let r = Range(m.range(at: 1), in: remainder),
+               let full = Range(m.range, in: remainder) {
+                existingMention = String(remainder[r]) + " "
+                remainder.removeSubrange(full)
+            }
+        }
+        if let stripRe = try? NSRegularExpression(
+            pattern: #"^(?:\[작업\]\s+)?(?:([A-Za-z0-9_.-]+)\s+)?"#,
+            options: [.caseInsensitive]
+        ) {
+            let ns = remainder as NSString
+            if let m = stripRe.firstMatch(in: remainder, range: NSRange(location: 0, length: ns.length)),
+               let r = Range(m.range, in: remainder) {
+                let matchedHead = String(remainder[r])
+                if matchedHead.contains("[작업]") || localRepos.contains(where: { repo in matchedHead.localizedCaseInsensitiveContains(repo) }) {
+                    remainder.removeSubrange(r)
+                }
+            }
+        }
+        composerState.draft = existingMention + tag + remainder.trimmingCharacters(in: .whitespaces)
+    }
+
+    func sendQuickBridgeAction(agentSource: String, command: String, bannerText: String) async {
+        guard !isSending else { return }
+        let mention = (agentSource == "antigravity") ? "@Antigravity" : "@Claude"
+        let text = "\(mention) \(command)"
+        isSending = true
+        defer { isSending = false }
+
+        var payload: [String: Any] = [
+            "message": text,
+            "attachments": [String](),
+            "mention_only": true,
+            "session_id": currentSessionID,
+            "participants": [agentSource],
+            "meeting_turns": 1,
+            "target": agentSource,
+        ]
+        if let active = activeMeeting {
+            payload["meeting_id"] = active.meeting_id
+        }
+        do {
+            let req = try makeRequest(path: "/api/chat/send", method: "POST", jsonBody: payload)
+            _ = try await performData(req)
+            showBanner(bannerText)
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func cancelPendingItems(_ pending: [ChatItem]) async {
+        guard !pending.isEmpty, !isCancellingPending else { return }
+        isCancellingPending = true
+        defer { isCancellingPending = false }
+
+        let ids = pending.map { $0.id }
+        let cancelPayload: [String: Any] = [
+            "ids": ids,
+            "session_id": currentSessionID,
+        ]
+        var cancelled = false
+        if let req = try? makeRequest(path: "/api/chat/cancel", method: "POST", jsonBody: cancelPayload),
+           (try? await performData(req)) != nil {
+            cancelled = true
+        }
+
+        if !cancelled {
+            let meetingIDs = Set(pending.compactMap { $0.meeting_id })
+            for mid in meetingIDs {
+                if let req = try? makeRequest(path: "/api/chat/end", method: "POST", jsonBody: ["meeting_id": mid]),
+                   (try? await performData(req)) != nil {
+                    cancelled = true
+                }
+            }
+            for item in pending where item.meeting_id == nil {
+                let passPayload: [String: Any] = ["id": item.id, "pass": true]
+                if let req = try? makeRequest(path: "/api/chat/reply", method: "POST", jsonBody: passPayload),
+                   (try? await performData(req)) != nil {
+                    cancelled = true
+                }
+            }
+        }
+
+        if cancelled {
+            showBanner("대기 중인 지시를 즉시 중지했습니다")
+            await refreshFeed()
+        } else {
+            errorMessage = "지시 중지 요청에 실패했습니다"
+        }
+    }
+
+    func loadSavedAPIKey() {
+        if let envKey = ProcessInfo.processInfo.environment["AI_OFFICE_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envKey.isEmpty {
+            self.apiKey = envKey
+            self.needsAPIKey = false
+            return
+        }
+        if let content = try? String(contentsOf: Self.keyFileURL, encoding: .utf8) {
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                self.apiKey = trimmed
+                self.needsAPIKey = false
+                return
+            }
+        }
+        self.needsAPIKey = true
+    }
+
+    func saveAPIKey(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            let dir = Self.keyFileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try (trimmed + "\n").write(to: Self.keyFileURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.keyFileURL.path)
+            self.apiKey = trimmed
+            self.apiKeyInput = ""
+            self.needsAPIKey = false
+            self.errorMessage = nil
+            Task { await refreshFeed() }
+        } catch {
+            self.errorMessage = "API 키 저장 실패: \(error.localizedDescription)"
+        }
+    }
+
+    var hasEmptyAPIKey: Bool { apiKey.isEmpty }
+
+    func relayGET(path: String, timeout: TimeInterval = 15) async throws -> (Data, HTTPURLResponse) {
+        let base = relayURL.hasSuffix("/") ? String(relayURL.dropLast()) : relayURL
+        let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
+        guard let url = URL(string: "\(base)\(cleanPath)") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        relayAuth.authorize(&req, apiKey: apiKey)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http)
+    }
+
+    func relayPOSTJSON<T: Encodable>(path: String, body: T, timeout: TimeInterval = 15) async throws -> (Data, HTTPURLResponse) {
+        let base = relayURL.hasSuffix("/") ? String(relayURL.dropLast()) : relayURL
+        let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
+        guard let url = URL(string: "\(base)\(cleanPath)") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONEncoder().encode(body)
+        relayAuth.authorize(&req, apiKey: apiKey)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http)
+    }
+
+    func relayDELETE(path: String, timeout: TimeInterval = 15) async throws -> (Data, HTTPURLResponse) {
+        let base = relayURL.hasSuffix("/") ? String(relayURL.dropLast()) : relayURL
+        let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
+        guard let url = URL(string: "\(base)\(cleanPath)") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "DELETE"
+        relayAuth.authorize(&req, apiKey: apiKey)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http)
+    }
+
+    func startPolling() {
+        pollTask?.cancel()
+        sseTask?.cancel()
+        updateCheckTask?.cancel()
+        updateCheckTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runUpdateCheckLoop()
+        }
+        sseTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runSSELoop()
+        }
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                if !self.apiKey.isEmpty {
+                    await self.refreshFeed()
+                }
+                let waitNs: UInt64 = self.sseConnected ? 20_000_000_000 : 3_000_000_000
+                try? await Task.sleep(nanoseconds: waitNs)
+            }
+        }
+    }
+
+    private func runSSELoop() async {
+        while !Task.isCancelled {
+            if apiKey.isEmpty {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            var retryNs: UInt64 = 3_000_000_000
+            do {
+                guard let url = URL(string: "\(relayURL)/api/chat/events") else {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    continue
+                }
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.timeoutInterval = 35
+                relayAuth.authorize(&req, apiKey: apiKey)
+                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                let (bytes, response) = try await session.bytes(for: req)
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    if http.statusCode == 404 {
+                        retryNs = 30_000_000_000
+                    }
+                    self.sseConnected = false
+                    try? await Task.sleep(nanoseconds: retryNs)
+                    continue
+                }
+                self.sseConnected = true
+                for try await line in bytes.lines {
+                    if Task.isCancelled { break }
+                    if line.hasPrefix("event: update") || line.hasPrefix("event: ready") {
+                        await self.refreshFeed()
+                    }
+                }
+            } catch {
+                // Reconnect with fallback polling active
+            }
+            self.sseConnected = false
+            try? await Task.sleep(nanoseconds: retryNs)
+        }
+    }
+
+    func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+        sseTask?.cancel()
+        sseTask = nil
+        updateCheckTask?.cancel()
+        updateCheckTask = nil
+        sseConnected = false
+    }
+
+    var summaryBadgeText: String {
+        if let m = activeMeeting {
+            let count = m.speech_count ?? 0
+            let modeLabel = (m.mode == "round") ? "순서제" : "자유 토론"
+            return "\(modeLabel) 진행 중 · \(count)회"
+        }
+        if chatMode == .oneOnOne {
+            return "1:1 · \(OfficeCatalog.displayName(for: oneOnOneTarget))"
+        }
+        let disc = discussionMode == .free ? "자유 토론" : "순서제"
+        return "전체 회의 · \(selectedParticipants.count)명 · \(disc)"
+    }
+
+    // MARK: - HTTP Helpers
+
+    private func makeRequest(path: String, method: String = "GET", jsonBody: [String: Any]? = nil) throws -> URLRequest {
+        guard let url = URL(string: relayURL + path) else {
+            throw NSError(domain: "AIOffice", code: 1, userInfo: [NSLocalizedDescriptionKey: "잘못된 릴레이 주소"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        req.httpMethod = method
+        relayAuth.authorize(&req, apiKey: apiKey)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let jsonBody {
+            req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody, options: [])
+        }
+        return req
+    }
+
+    private func performData(_ req: URLRequest) async throws -> Data {
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if http.statusCode == 401 {
+                throw NSError(
+                    domain: "AIOffice",
+                    code: 401,
+                    userInfo: [NSLocalizedDescriptionKey: "인증 오류(401): Render 서버 최신 배포 또는 API 키를 확인해 주세요."]
+                )
+            }
+            let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
+            throw NSError(
+                domain: "AIOffice",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: detail ?? "서버 오류 (HTTP \(http.statusCode))"]
+            )
+        }
+        return data
+    }
+
+    // MARK: - Feed & Chat Actions
+
+    var currentSessionTitle: String {
+        if let found = sessions.first(where: { sess in sess.id == currentSessionID }) {
+            return found.title
+        }
+        return "기본 회의실"
+    }
+
+    func selectSession(_ id: String) {
+        let target = id.isEmpty ? "default" : id
+        let changed = (target != currentSessionID)
+        currentSessionID = target
+        UserDefaults.standard.set(target, forKey: "ai_office_session_id")
+        selectedArtifactID = nil
+        previewAttachmentData = nil
+        previewAttachmentID = nil
+        lastFeedETag = nil
+        hasHydratedNotifications = false
+        if changed {
+            hasLoadedFeedOnce = false
+            rebuildArtifactCaches(for: [])
+            items = []
+        }
+        Task { await refreshFeed() }
+    }
+
+    func createSession() async {
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/sessions",
+                method: "POST",
+                jsonBody: ["title": "새 세션"]
+            )
+            let data = try await performData(req)
+            let decoded = try JSONDecoder().decode(SessionMutationResponse.self, from: data)
+            if let list = decoded.sessions, !list.isEmpty {
+                self.sessions = list
+            }
+            if let created = decoded.session {
+                selectSession(created.id)
+                showBanner("새 세션을 만들었습니다.")
+            } else {
+                await refreshFeed()
+            }
+        } catch {
+            let msg = error.localizedDescription
+            if msg.contains("Not Found") || msg.contains("404") {
+                errorMessage = "릴레이 서버(Render)에 세션 API가 아직 배포되지 않았습니다. Render에서 Deploy latest commit을 한 번 눌러주세요."
+            } else {
+                errorMessage = msg
+            }
+        }
+    }
+
+    func beginRenameSession(_ sess: ChatSession) {
+        renameSessionID = sess.id
+        renameSessionTitle = sess.title
+        showRenameSession = true
+    }
+
+    func commitRenameSession() async {
+        let title = renameSessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !renameSessionID.isEmpty else {
+            showRenameSession = false
+            return
+        }
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/sessions/rename",
+                method: "POST",
+                jsonBody: ["id": renameSessionID, "title": title]
+            )
+            let data = try await performData(req)
+            let decoded = try JSONDecoder().decode(SessionMutationResponse.self, from: data)
+            if let list = decoded.sessions, !list.isEmpty {
+                self.sessions = list
+            }
+            showRenameSession = false
+            showBanner("세션 이름을 변경했습니다.")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func requestDeleteSession(_ sess: ChatSession) {
+        deleteSessionTarget = sess
+        showDeleteSessionConfirm = true
+    }
+
+    func confirmDeleteSession() async {
+        guard let sess = deleteSessionTarget else {
+            showDeleteSessionConfirm = false
+            return
+        }
+        showDeleteSessionConfirm = false
+        deleteSessionTarget = nil
+        await deleteSession(sess)
+    }
+
+    func deleteSession(_ sess: ChatSession) async {
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/sessions/delete",
+                method: "POST",
+                jsonBody: ["id": sess.id]
+            )
+            let data = try await performData(req)
+            let decoded = try JSONDecoder().decode(SessionMutationResponse.self, from: data)
+            if let list = decoded.sessions, !list.isEmpty {
+                self.sessions = list
+            }
+            let nextID = decoded.next_session_id ?? self.sessions.first?.id ?? "default"
+            if currentSessionID == sess.id || !self.sessions.contains(where: { item in item.id == currentSessionID }) {
+                selectSession(nextID)
+            } else {
+                await refreshFeed()
+            }
+            if decoded.reset_only == true {
+                showBanner("마지막 세션의 대화를 비우고 초기화했습니다.")
+            } else {
+                showBanner("'\(sess.title)' 세션을 삭제했습니다.")
+            }
+        } catch {
+            let msg = error.localizedDescription
+            if msg.contains("Not Found") || msg.contains("404") {
+                errorMessage = "릴레이 서버(Render)에 세션 API가 아직 배포되지 않았습니다. Render에서 Deploy latest commit을 한 번 눌러주세요."
+            } else {
+                errorMessage = msg
+            }
+        }
+    }
+
+    func refreshFeed() async {
+        guard !apiKey.isEmpty else { return }
+        do {
+            let encodedSid = currentSessionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
+            var req = try makeRequest(path: "/api/chat/feed?session_id=\(encodedSid)")
+            if let etag = lastFeedETag {
+                req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+            let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode == 304 {
+                    if !self.hasLoadedFeedOnce { self.hasLoadedFeedOnce = true }
+                    if self.errorMessage != nil { self.errorMessage = nil }
+                    return
+                }
+                if http.statusCode == 401 {
+                    throw NSError(
+                        domain: "AIOffice",
+                        code: 401,
+                        userInfo: [NSLocalizedDescriptionKey: "인증 오류(401): Render 서버 최신 배포 또는 API 키를 확인해 주세요."]
+                    )
+                }
+                if !(200...299).contains(http.statusCode) {
+                    let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
+                    throw NSError(
+                        domain: "AIOffice",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: detail ?? "서버 오류 (HTTP \(http.statusCode))"]
+                    )
+                }
+                if let newETag = http.value(forHTTPHeaderField: "ETag"), !newETag.isEmpty {
+                    self.lastFeedETag = newETag
+                }
+            }
+            let decoded = try JSONDecoder().decode(FeedResponse.self, from: data)
+            if let rawExec = decoded.local_exec, let parsedExec = LocalExecMode(rawValue: rawExec), self.localExecMode != parsedExec {
+                self.localExecMode = parsedExec
+                UserDefaults.standard.set(parsedExec.rawValue, forKey: "ai_office_local_exec_mode")
+            }
+            if let list = decoded.sessions, !list.isEmpty {
+                if self.sessions != list {
+                    self.sessions = list
+                }
+                if !list.contains(where: { sess in sess.id == self.currentSessionID }) {
+                    self.currentSessionID = "default"
+                    self.lastFeedETag = nil
+                    UserDefaults.standard.set("default", forKey: "ai_office_session_id")
+                }
+            }
+            if let deletedList = decoded.deleted_artifacts {
+                let nextDeleted = Set(deletedList)
+                if self.permanentlyDeletedArtifactIDs != nextDeleted {
+                    self.permanentlyDeletedArtifactIDs = nextDeleted
+                }
+            }
+            let nextItems = decoded.items ?? []
+            self.deliverReplyNotifications(for: nextItems)
+            if self.items != nextItems {
+                self.rebuildArtifactCaches(for: nextItems)
+                self.items = nextItems
+            }
+            if !self.hasLoadedFeedOnce {
+                self.hasLoadedFeedOnce = true
+            }
+            let nextMeetings = decoded.active_meetings ?? []
+            if self.activeMeetings != nextMeetings {
+                self.activeMeetings = nextMeetings
+            }
+            let nextAgendas = decoded.agendas ?? []
+            if self.agendas != nextAgendas {
+                self.agendas = nextAgendas
+            }
+            if let sel = selectedAgendaID, !self.agendas.contains(where: { ag in ag.id == sel && ag.status != "done" }) {
+                self.selectedAgendaID = nil
+            }
+            if self.errorMessage != nil {
+                self.errorMessage = nil
+            }
+
+            let unacked = self.items.filter { ($0.acked != true) && $0.status == "done" }.map { $0.id }
+            if !unacked.isEmpty {
+                let ackReq = try? makeRequest(path: "/api/chat/ack", method: "POST", jsonBody: ["ids": unacked])
+                if let ackReq { _ = try? await session.data(for: ackReq) }
+            }
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    func sendMessage(draftText: String) async -> Bool {
+        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !pendingAttachments.isEmpty else { return false }
+        guard !isSending else { return false }
+
+        if chatMode == .meeting && selectedParticipants.isEmpty {
+            errorMessage = "참가 비서를 한 명 이상 선택해 주세요."
+            return false
+        }
+
+        isSending = true
+        optimisticUserMessage = text.isEmpty ? "(첨부 파일)" : text
+        scrollToBottomNonce &+= 1
+        defer {
+            isSending = false
+            optimisticUserMessage = nil
+        }
+
+        var payload: [String: Any] = [
+            "message": text,
+            "attachments": pendingAttachments.map { $0.id },
+            "mention_only": true,
+            "session_id": currentSessionID,
+        ]
+        if let replyTarget {
+            payload["reply_to"] = replyTarget.id
+        }
+
+        if chatMode == .oneOnOne {
+            payload["participants"] = [oneOnOneTarget]
+            payload["meeting_turns"] = 1
+            payload["target"] = oneOnOneTarget
+            if let agendaID = selectedAgendaID {
+                payload["agenda_id"] = agendaID
+            }
+        } else {
+            let ordered = OfficeCatalog.agents.map { $0.id }.filter { selectedParticipants.contains($0) }
+            payload["participants"] = ordered
+            payload["mode"] = discussionMode.rawValue
+            if let active = activeMeeting {
+                payload["meeting_id"] = active.meeting_id
+            } else if let agendaID = selectedAgendaID {
+                payload["agenda_id"] = agendaID
+            }
+        }
+
+        do {
+            let req = try makeRequest(path: "/api/chat/send", method: "POST", jsonBody: payload)
+            _ = try await performData(req)
+            replyTarget = nil
+            pendingAttachments = []
+            errorMessage = nil
+            scrollToBottomNonce &+= 1
+            await refreshFeed()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func extendMeeting() async {
+        guard let active = activeMeeting else { return }
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/extend",
+                method: "POST",
+                jsonBody: ["meeting_id": active.meeting_id, "add_turns": 4]
+            )
+            _ = try await performData(req)
+            showBanner("회의를 4턴 연장했습니다.")
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func endMeeting() async {
+        guard let active = activeMeeting else { return }
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/end",
+                method: "POST",
+                jsonBody: ["meeting_id": active.meeting_id]
+            )
+            _ = try await performData(req)
+            showBanner("진행 중인 회의를 종료했습니다.")
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func requestSummary() async {
+        do {
+            let req = try makeRequest(path: "/api/chat/summarize", method: "POST")
+            _ = try await performData(req)
+            showBanner("대화 요약을 요청했습니다.")
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func clearScreen() async {
+        do {
+            let encodedSid = currentSessionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
+            let req = try makeRequest(path: "/api/chat/clear?session_id=\(encodedSid)", method: "POST")
+            _ = try await performData(req)
+            showBanner("화면을 비웠습니다. (원본 기록은 서버에 보존됩니다)")
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Agendas
+
+    func addAgenda() async {
+        let title = newAgendaTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+        let ordered = OfficeCatalog.agents.map { $0.id }.filter { selectedParticipants.contains($0) }
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/agenda",
+                method: "POST",
+                jsonBody: ["title": title, "invitees": ordered]
+            )
+            _ = try await performData(req)
+            newAgendaTitle = ""
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func cycleAgendaStatus(_ agenda: AgendaItem) async {
+        let next: String
+        switch agenda.status {
+        case "waiting": next = "active"
+        case "active": next = "done"
+        default: next = "waiting"
+        }
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/agenda/status",
+                method: "POST",
+                jsonBody: ["id": agenda.id, "status": next]
+            )
+            _ = try await performData(req)
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func deleteAgenda(_ agenda: AgendaItem) async {
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/agenda/delete",
+                method: "POST",
+                jsonBody: ["id": agenda.id]
+            )
+            _ = try await performData(req)
+            if selectedAgendaID == agenda.id { selectedAgendaID = nil }
+            await refreshFeed()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Attachments (Multipart Upload)
+
+    func pickFiles() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.prompt = "첨부"
+        if panel.runModal() == .OK {
+            let urls = panel.urls
+            Task {
+                for url in urls {
+                    await uploadFile(url: url)
+                }
+            }
+        }
+    }
+
+    func uploadFile(url: URL) async {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        do {
+            let fileData = try Data(contentsOf: url)
+            let filename = url.lastPathComponent
+            let mimeType = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            let boundary = "Boundary-\(UUID().uuidString)"
+
+            guard let endpoint = URL(string: relayURL + "/api/chat/upload") else { return }
+            var req = URLRequest(url: endpoint, timeoutInterval: 60)
+            req.httpMethod = "POST"
+            relayAuth.authorize(&req, apiKey: apiKey)
+            req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+            var body = Data()
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+            body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+            body.append(fileData)
+            body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+            req.httpBody = body
+
+            let respData = try await performData(req)
+            let uploaded = try JSONDecoder().decode(UploadResponse.self, from: respData)
+            pendingAttachments.append(PendingAttachment(id: uploaded.id, filename: uploaded.filename ?? filename))
+            showBanner("첨부 완료: \(uploaded.filename ?? filename)")
+        } catch {
+            errorMessage = "첨부 실패: \(error.localizedDescription)"
+        }
+    }
+
+    func attachmentFullURL(_ relativeOrFull: String) -> URL? {
+        if relativeOrFull.hasPrefix("http://") || relativeOrFull.hasPrefix("https://") {
+            return URL(string: relativeOrFull)
+        }
+        return URL(string: relayURL + relativeOrFull)
+    }
+
+    func fetchAttachmentData(path: String) async -> Data? {
+        let key = path as NSString
+        if let cached = attachmentCache.object(forKey: key) {
+            return cached as Data
+        }
+        guard let url = attachmentFullURL(path) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 20)
+        relayAuth.authorize(&req, apiKey: apiKey)
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        attachmentCache.setObject(data as NSData, forKey: key, cost: data.count)
+        return data
+    }
+
+    // MARK: - Local Mac Helper Scripts (Instant Poll & Vault/Drive Daily Archive)
+
+    func triggerInstantPoll() async {
+        guard !isPollingNow else { return }
+        isPollingNow = true
+        defer { isPollingNow = false }
+
+        let script = Self.toolsDirURL.appendingPathComponent("poller.py").path
+        guard FileManager.default.fileExists(atPath: script) else {
+            errorMessage = "poller.py를 찾을 수 없습니다: \(script)"
+            return
+        }
+        showBanner("Antigravity · Claude · Gemini 호출 확인 중…")
+        let exitCode = await runLocalPython(args: [
+            script, "--once", "--sources", "antigravity,claude,gemini",
+            "--auto-pass", "--auto-guard", "--auto-reply",
+        ])
+        await refreshFeed()
+        if exitCode == 0 {
+            showBanner("즉시 확인을 마쳤습니다.")
+        } else {
+            errorMessage = "즉시 확인 중 오류가 발생했습니다 (코드 \(exitCode))."
+        }
+    }
+
+    func runDailyArchive() async {
+        guard !isArchiving else { return }
+        isArchiving = true
+        defer { isArchiving = false }
+
+        let script = Self.toolsDirURL.appendingPathComponent("archive_daily.py").path
+        if FileManager.default.fileExists(atPath: script) {
+            showBanner("Vault · Google Drive 일일 정리 저장 중…")
+            let exitCode = await runLocalPython(args: [script])
+            if exitCode == 0 {
+                showBanner("오늘 대화 정리를 Vault와 Google Drive에 저장했습니다.")
+            } else {
+                errorMessage = "일일 정리 저장 실패 (코드 \(exitCode))."
+            }
+            return
+        }
+
+        // Built-in standalone archiver (standalone local archiver)
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.timeZone = TimeZone(identifier: "Asia/Seoul")
+        let today = df.string(from: Date())
+        var lines: [String] = ["# AI 비서실 일일 정리 (\(today))"]
+        for item in items where item.passed != true {
+            let who = OfficeCatalog.displayName(for: item.source)
+            let body = (item.source == "web" ? (item.message ?? "") : (item.reply ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+            if body.isEmpty { continue }
+            let t = TimeHelper.shortTime(item.replied_at ?? item.created_at)
+            lines.append("## \(who) \(t)\n\n\(body)")
+        }
+        let html = ArtifactExtractor.renderMarkdownHTML(lines.joined(separator: "\n\n---\n\n"))
+
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let cloudStorage = home.appendingPathComponent("Library/CloudStorage")
+        var baseRoot: URL? = nil
+        if let entries = try? FileManager.default.contentsOfDirectory(at: cloudStorage, includingPropertiesForKeys: nil) {
+            for entry in entries.sorted(by: { a, b in a.lastPathComponent < b.lastPathComponent }) {
+                if entry.lastPathComponent.hasPrefix("GoogleDrive-") {
+                    for sub in ["내 드라이브", "My Drive"] {
+                        let cand = entry.appendingPathComponent(sub)
+                        if FileManager.default.fileExists(atPath: cand.path) {
+                            baseRoot = cand
+                            break
+                        }
+                    }
+                    if baseRoot != nil { break }
+                }
+            }
+        }
+        let usedDrive = (baseRoot != nil)
+        let targetDir = (baseRoot ?? home.appendingPathComponent("Documents"))
+            .appendingPathComponent("AI 비서실 대화기록")
+            .appendingPathComponent(today)
+        let outFile = targetDir.appendingPathComponent("\(today)-일일정리.html")
+        do {
+            try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            try html.write(to: outFile, atomically: true, encoding: .utf8)
+            if usedDrive {
+                showBanner("오늘 대화를 Google Drive에 저장했습니다 (\(today)-일일정리.html)")
+            } else {
+                showBanner("오늘 대화를 문서 폴더에 저장했습니다 (AI 비서실 대화기록/\(today)/)")
+            }
+        } catch {
+            errorMessage = "일일 저장 실패: \(error.localizedDescription)"
+        }
+    }
+
+    private func runLocalPython(args: [String]) async -> Int32 {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+                proc.arguments = ["python3"] + args
+                var env = ProcessInfo.processInfo.environment
+                let home = FileManager.default.homeDirectoryForCurrentUser.path
+                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(home)/.local/bin:\(home)/.antigravity/antigravity/bin:\(home)/.npm-global/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                proc.environment = env
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    continuation.resume(returning: proc.terminationStatus)
+                } catch {
+                    continuation.resume(returning: -1)
+                }
+            }
+        }
+    }
+
+    func setNotifyMode(_ mode: NotifyMode) {
+        notifyMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "ai_office_notify_mode")
+        if mode != .off {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        }
+    }
+
+    func setLocalExecMode(_ mode: LocalExecMode) {
+        localExecMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "ai_office_local_exec_mode")
+        Task {
+            do {
+                let req = try makeRequest(
+                    path: "/api/chat/room-policy",
+                    method: "POST",
+                    jsonBody: ["local_exec": mode.rawValue]
+                )
+                _ = try await performData(req)
+                showBanner("로컬 실행 권한을 '\(mode.displayName)'으로 설정했습니다")
+            } catch {
+                showBanner("로컬 실행 권한 동기화 실패: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func sendTestNotification() {
+        postLocalNotification(
+            id: "test-\(UUID().uuidString)",
+            title: "AI 비서실 알림 테스트",
+            body: notifyMode == .museOnly
+                ? "뮤즈 요약이 도착하면 이렇게 맥북 알림을 보내드릴게요."
+                : "각 비서(클로드·제미나이·안티그래비티·뮤즈) 답변이 오면 바로 알려드릴게요."
+        )
+        showBanner("테스트 알림을 보냈습니다")
+    }
+
+    private func deliverReplyNotifications(for nextItems: [ChatItem]) {
+        let completedReplies = nextItems.filter { item in
+            item.source != "web"
+                && item.status == "done"
+                && item.passed != true
+                && !(item.reply ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !hasHydratedNotifications {
+            for item in completedReplies {
+                notifiedItemIDs.insert(item.id)
+            }
+            hasHydratedNotifications = true
+            return
+        }
+        var fresh: [ChatItem] = []
+        for item in completedReplies {
+            if !notifiedItemIDs.contains(item.id) {
+                notifiedItemIDs.insert(item.id)
+                fresh.append(item)
+            }
+        }
+        guard notifyMode != .off, !fresh.isEmpty else { return }
+        for item in fresh {
+            if notifyMode == .museOnly && item.source != "muse" {
+                continue
+            }
+            let sender = OfficeCatalog.displayName(for: item.source)
+            let rawReply = item.reply ?? ""
+            let cleaned = ArtifactExtractor.stripVisualBlocks(from: rawReply)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let preview = cleaned.isEmpty ? "새 결과물·시각화가 도착했습니다." : String(cleaned.prefix(110))
+            postLocalNotification(id: "reply-\(item.id)", title: "\(sender) 답변", body: preview)
+        }
+    }
+
+    private func postLocalNotification(id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req) { error in
+            if error != nil {
+                let safeTitle = title.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                let safeBody = body.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                let script = "display notification \"\(safeBody)\" with title \"\(safeTitle)\" sound name \"Glass\""
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                proc.arguments = ["-e", script]
+                try? proc.run()
+            }
+        }
+    }
+
+    func showBanner(_ message: String) {
+        withAnimation(OfficeMotion.snappy) {
+            statusBanner = message
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if self?.statusBanner == message {
+                withAnimation(OfficeMotion.snappy) {
+                    self?.statusBanner = ""
+                }
+            }
+        }
+    }
+
+}
+
+// MARK: - Views
+
+@MainActor
+final class ImageLoader: ObservableObject {
+    @Published var image: NSImage? = nil
+}
+
+struct AuthenticatedImageView: View {
+    @EnvironmentObject var store: OfficeStore
+    let urlPath: String
+    @StateObject private var loader = ImageLoader()
+
+    var body: some View {
+        Group {
+            if let image = loader.image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: 320, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: 80, height: 60)
+            }
+        }
+        .task(id: urlPath) {
+            if let data = await store.fetchAttachmentData(path: urlPath),
+               let img = NSImage(data: data) {
+                loader.image = img
+            }
+        }
+    }
+}
+
+struct AgentActivityTrayView: View {
+    @EnvironmentObject var store: OfficeStore
+    let pending: [ChatItem]
+
+    private func phaseText(for item: ChatItem, elapsed: Int) -> String {
+        let msg = (item.message ?? "").lowercased()
+        let isSearch = msg.contains("검색") || msg.contains("조사") || msg.contains("찾") || msg.contains("자료")
+        let stages: [String]
+        if item.source == "gemini" || isSearch {
+            stages = ["자료 검색 중", "핵심 내용 정리 중", "답변 다듬는 중"]
+        } else if item.source == "claude" {
+            stages = ["요청 분석 중", "작업 처리 중", "답변 정리 중"]
+        } else if item.source == "antigravity" {
+            stages = ["구조 파악 중", "기술 검토 · 작업 중", "결과 정리 중"]
+        } else if item.source == "muse" {
+            stages = ["안건 확인 중", "역할 조율 중", "정리 작성 중"]
+        } else {
+            stages = ["내용 확인 중", "작업 진행 중", "답변 정리 중"]
+        }
+        let idx = min(stages.count - 1, max(0, elapsed / 7))
+        return stages[idx]
+    }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let uniqueAgents: [ChatItem] = {
+                var seen: Set<String> = []
+                var out: [ChatItem] = []
+                for it in pending {
+                    if !seen.contains(it.source) {
+                        seen.insert(it.source)
+                        out.append(it)
+                    }
+                }
+                return out
+            }()
+            let primaryItem = uniqueAgents.first
+            let started = uniqueAgents.compactMap { TimeHelper.parse($0.created_at) }.min() ?? context.date
+            let elapsed = max(0, Int(context.date.timeIntervalSince(started)))
+            let accent = primaryItem.map { OfficeCatalog.accent(for: $0.source) } ?? Color.accentColor
+            let summaryText: String = {
+                if uniqueAgents.count == 1, let first = primaryItem {
+                    return "\(OfficeCatalog.displayName(for: first.source)) · \(phaseText(for: first, elapsed: elapsed))"
+                }
+                let names = uniqueAgents.prefix(3).map { OfficeCatalog.displayName(for: $0.source) }.joined(separator: ", ")
+                return "\(names) 작업 중 (\(uniqueAgents.count)명)"
+            }()
+
+            HStack(spacing: 8) {
+                SmoothWaveDotsView(color: accent)
+
+                HStack(spacing: -4) {
+                    ForEach(uniqueAgents.prefix(3)) { item in
+                        AgentAvatarBadge(source: item.source, size: 16)
+                    }
+                }
+
+                Text(summaryText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                if elapsed > 0 {
+                    Text("· \(elapsed)초")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+
+                if elapsed >= 30 {
+                    Text("· 평소보다 조금 걸리고 있어요")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+
+                Button {
+                    Task { await store.cancelPendingItems(pending) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text(store.isCancellingPending ? "중지 중…" : "중지")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Color.red.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.red.opacity(0.32), lineWidth: 1))
+                    .foregroundStyle(Color.red)
+                }
+                .buttonStyle(SnappyPressButtonStyle(scale: 0.94))
+                .disabled(store.isCancellingPending)
+                .help("무한 대기 중인 지시를 즉시 중지")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04), in: Capsule())
+        }
+    }
+}
+
+struct MathMessageSegment: Identifiable {
+    let id: String
+    let isEquation: Bool
+    let content: String
+}
+
+struct MathFractionParts {
+    let prefix: String
+    let numerator: String
+    let denominator: String
+    let suffix: String
+}
+
+enum MathFormatter {
+    private static let displayMathRegex = try? NSRegularExpression(
+        pattern: #"\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]"#,
+        options: []
+    )
+    private static let inlineParenMathRegex = try? NSRegularExpression(
+        pattern: #"\\\(([^\n]+?)\\\)"#,
+        options: []
+    )
+    private static let inlineDollarMathRegex = try? NSRegularExpression(
+        pattern: #"(?<![\\$])\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d)"#,
+        options: []
+    )
+    private static let currencyOnlyRegex = try? NSRegularExpression(
+        pattern: #"^\s*\d[\d,.\s]*(?:[kKmMbB]|원|달러|USD|KRW)?\s*$"#,
+        options: []
+    )
+
+    private static let latexSymbols: [(String, String)] = [
+        ("\\varepsilon", "ε"), ("\\epsilon", "ε"), ("\\varphi", "φ"), ("\\phi", "φ"),
+        ("\\vartheta", "θ"), ("\\theta", "θ"), ("\\varrho", "ρ"), ("\\rho", "ρ"),
+        ("\\alpha", "α"), ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"),
+        ("\\zeta", "ζ"), ("\\eta", "η"), ("\\iota", "ι"), ("\\kappa", "κ"),
+        ("\\lambda", "λ"), ("\\mu", "μ"), ("\\nu", "ν"), ("\\xi", "ξ"),
+        ("\\pi", "π"), ("\\sigma", "σ"), ("\\tau", "τ"), ("\\upsilon", "υ"),
+        ("\\chi", "χ"), ("\\psi", "ψ"), ("\\omega", "ω"),
+        ("\\Gamma", "Γ"), ("\\Delta", "Δ"), ("\\Theta", "Θ"), ("\\Lambda", "Λ"),
+        ("\\Xi", "Ξ"), ("\\Pi", "Π"), ("\\Sigma", "Σ"), ("\\Phi", "Φ"),
+        ("\\Psi", "Ψ"), ("\\Omega", "Ω"),
+        ("\\rightleftharpoons", "⇌"), ("\\leftrightarrows", "⇆"),
+        ("\\longrightarrow", "⟶"), ("\\longleftarrow", "⟵"),
+        ("\\Longleftrightarrow", "⟺"), ("\\Longrightarrow", "⟹"), ("\\Longleftarrow", "⟸"),
+        ("\\Leftrightarrow", "⇔"), ("\\Rightarrow", "⇒"), ("\\Leftarrow", "⇐"),
+        ("\\implies", "⇒"), ("\\iff", "⇔"),
+        ("\\leftrightarrow", "↔"), ("\\rightarrow", "→"), ("\\leftarrow", "←"), ("\\to", "→"),
+        ("\\bullet", "•"), ("\\cdot", "·"), ("\\cdots", "⋯"), ("\\ldots", "…"), ("\\dots", "…"),
+        ("\\star", "⋆"), ("\\prime", "′"), ("\\dagger", "†"), ("\\ddagger", "‡"),
+        ("\\times", "×"), ("\\pm", "±"), ("\\mp", "∓"), ("\\div", "÷"),
+        ("\\leq", "≤"), ("\\le", "≤"), ("\\geq", "≥"), ("\\ge", "≥"),
+        ("\\neq", "≠"), ("\\ne", "≠"), ("\\approx", "≈"), ("\\equiv", "≡"),
+        ("\\propto", "∝"), ("\\simeq", "≃"), ("\\sim", "∼"), ("\\cong", "≅"),
+        ("\\infty", "∞"), ("\\partial", "∂"), ("\\nabla", "∇"), ("\\hbar", "ℏ"), ("\\ell", "ℓ"),
+        ("\\sum", "∑"), ("\\prod", "∏"), ("\\oint", "∮"), ("\\int", "∫"),
+        ("\\notin", "∉"), ("\\in", "∈"), ("\\subseteq", "⊆"), ("\\subset", "⊂"),
+        ("\\supseteq", "⊇"), ("\\supset", "⊃"), ("\\cup", "∪"), ("\\cap", "∩"),
+        ("\\forall", "∀"), ("\\exists", "∃"), ("\\emptyset", "∅"), ("\\therefore", "∴"), ("\\because", "∵"),
+        ("\\degree", "°"), ("\\deg", "°"), ("\\circ", "°"), ("\\angle", "∠"), ("\\perp", "⊥"), ("\\parallel", "∥"),
+        ("\\triangle", "△"),
+        ("\\mathbb{R}", "ℝ"), ("\\mathbb{C}", "ℂ"), ("\\mathbb{N}", "ℕ"), ("\\mathbb{Z}", "ℤ"), ("\\mathbb{Q}", "ℚ"),
+        ("\\qquad", "   "), ("\\quad", "  "),
+        ("\\Bigl", ""), ("\\Bigr", ""), ("\\bigl", ""), ("\\bigr", ""),
+        ("\\left", ""), ("\\right", ""),
+        ("\\,", " "), ("\\;", " "), ("\\:", " "), ("\\!", ""), ("\\ ", " "),
+        ("\\%", "%"), ("\\&", "&"), ("\\#", "#"), ("\\_", "_"), ("\\{", "{"), ("\\}", "}")
+    ]
+
+    private static let superMap: [Character: String] = [
+        "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+        "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+        "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾",
+        "n": "ⁿ", "i": "ⁱ"
+    ]
+
+    private static let subMap: [Character: String] = [
+        "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+        "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+        "+": "₊", "-": "₋", "=": "₌", "(": "₍", ")": "₎",
+        "a": "ₐ", "e": "ₑ", "h": "ₕ", "i": "ᵢ", "j": "ⱼ",
+        "k": "ₖ", "l": "ₗ", "m": "ₘ", "n": "ₙ", "o": "ₒ",
+        "p": "ₚ", "r": "ᵣ", "s": "ₛ", "t": "ₜ", "u": "ᵤ",
+        "v": "ᵥ", "x": "ₓ"
+    ]
+
+    static func splitBlocks(_ text: String) -> [MathMessageSegment] {
+        guard text.contains("$$") || text.contains("\\["), let re = displayMathRegex else {
+            return [MathMessageSegment(id: "seg-0", isEquation: false, content: text)]
+        }
+        let ns = text as NSString
+        let matches = re.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        if matches.isEmpty {
+            return [MathMessageSegment(id: "seg-0", isEquation: false, content: text)]
+        }
+        var segments: [MathMessageSegment] = []
+        var cursor = 0
+        for (idx, m) in matches.enumerated() {
+            if m.range.location > cursor {
+                let prefix = ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prefix.isEmpty {
+                    segments.append(MathMessageSegment(id: "txt-\(idx)", isEquation: false, content: prefix))
+                }
+            }
+            let eqRaw: String
+            if m.range(at: 1).location != NSNotFound {
+                eqRaw = ns.substring(with: m.range(at: 1))
+            } else if m.range(at: 2).location != NSNotFound {
+                eqRaw = ns.substring(with: m.range(at: 2))
+            } else {
+                eqRaw = ""
+            }
+            let trimmedEq = eqRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedEq.isEmpty {
+                segments.append(MathMessageSegment(id: "eq-\(idx)", isEquation: true, content: trimmedEq))
+            }
+            cursor = m.range.location + m.range.length
+        }
+        if cursor < ns.length {
+            let tail = ns.substring(from: cursor).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                segments.append(MathMessageSegment(id: "txt-tail", isEquation: false, content: tail))
+            }
+        }
+        return segments.isEmpty ? [MathMessageSegment(id: "seg-0", isEquation: false, content: text)] : segments
+    }
+
+    static func formatInlineMath(in text: String) -> String {
+        var out = text
+        if out.contains("\\("), let re = inlineParenMathRegex {
+            let ns = out as NSString
+            let matches = re.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for m in matches {
+                    if m.range.location > cursor {
+                        rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                    }
+                    if m.range(at: 1).location != NSNotFound {
+                        let inner = ns.substring(with: m.range(at: 1))
+                        rebuilt += latexToReadable(inner)
+                    } else {
+                        rebuilt += ns.substring(with: m.range)
+                    }
+                    cursor = m.range.location + m.range.length
+                }
+                if cursor < ns.length {
+                    rebuilt += ns.substring(from: cursor)
+                }
+                out = rebuilt
+            }
+        }
+        if out.contains("$"), let re = inlineDollarMathRegex {
+            let ns = out as NSString
+            let matches = re.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                var cursor = 0
+                for m in matches {
+                    if m.range.location > cursor {
+                        rebuilt += ns.substring(with: NSRange(location: cursor, length: m.range.location - cursor))
+                    }
+                    if m.range(at: 1).location != NSNotFound {
+                        let inner = ns.substring(with: m.range(at: 1))
+                        var isCurrency = false
+                        if let curRe = currencyOnlyRegex {
+                            let innerNS = inner as NSString
+                            isCurrency = curRe.firstMatch(in: inner, range: NSRange(location: 0, length: innerNS.length)) != nil
+                        }
+                        rebuilt += isCurrency ? ns.substring(with: m.range) : latexToReadable(inner)
+                    } else {
+                        rebuilt += ns.substring(with: m.range)
+                    }
+                    cursor = m.range.location + m.range.length
+                }
+                if cursor < ns.length {
+                    rebuilt += ns.substring(from: cursor)
+                }
+                out = rebuilt
+            }
+        }
+        return out
+    }
+
+    private static func readBracedGroup(in chars: [Character], from start: Int) -> (content: String, nextIndex: Int)? {
+        var i = start
+        while i < chars.count && chars[i] == " " { i += 1 }
+        guard i < chars.count else { return nil }
+        if chars[i] != "{" {
+            if chars[i] == "\\" {
+                var j = i + 1
+                while j < chars.count && isASCIILetter(chars[j]) { j += 1 }
+                if j == i + 1 && j < chars.count { j += 1 }
+                return (String(chars[i..<j]), j)
+            }
+            return (String(chars[i]), i + 1)
+        }
+        var depth = 0
+        var buf: [Character] = []
+        var j = i
+        while j < chars.count {
+            let c = chars[j]
+            if c == "{" {
+                if depth > 0 { buf.append(c) }
+                depth += 1
+            } else if c == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return (String(buf), j + 1)
+                }
+                buf.append(c)
+            } else {
+                buf.append(c)
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    private static func mapScript(_ raw: String, map: [Character: String], prefix: String) -> String {
+        let converted = latexToReadable(raw)
+        var out = ""
+        for ch in converted {
+            if let mapped = map[ch] {
+                out += mapped
+            } else {
+                return "\(prefix)(\(converted))"
+            }
+        }
+        return out
+    }
+
+    private static func isASCIILetter(_ c: Character) -> Bool {
+        guard let ascii = c.asciiValue else { return false }
+        return (ascii >= 65 && ascii <= 90) || (ascii >= 97 && ascii <= 122)
+    }
+
+    private static func matchesPattern(_ chars: [Character], at index: Int, pattern: [Character]) -> Bool {
+        let m = pattern.count
+        guard index >= 0, index + m <= chars.count else { return false }
+        for k in 0..<m {
+            if chars[index + k] != pattern[k] { return false }
+        }
+        return true
+    }
+
+    private static func replaceUnaryCommand(_ text: String, cmd: String, transform: (String) -> String) -> String {
+        guard text.contains(cmd) else { return text }
+        let pat = Array(cmd)
+        let m = pat.count
+        guard m > 0 else { return text }
+        var chars = Array(text)
+        var safety = 0
+        var i = 0
+        while safety < 24, i + m <= chars.count {
+            if !matchesPattern(chars, at: i, pattern: pat) {
+                i += 1
+                continue
+            }
+            let afterCmd = i + m
+            if afterCmd < chars.count && isASCIILetter(chars[afterCmd]) {
+                i = afterCmd
+                continue
+            }
+            guard let group = readBracedGroup(in: chars, from: afterCmd),
+                  group.nextIndex >= i,
+                  group.nextIndex <= chars.count else {
+                i = afterCmd
+                continue
+            }
+            safety += 1
+            let replacement = Array(transform(group.content))
+            chars.replaceSubrange(i..<group.nextIndex, with: replacement)
+            i = 0
+        }
+        return String(chars)
+    }
+
+    private static func replaceBinaryFraction(_ text: String) -> String {
+        guard text.contains("\\frac") else { return text }
+        let pat = Array("\\frac")
+        let m = pat.count
+        var chars = Array(text)
+        var safety = 0
+        var i = 0
+        while safety < 24, i + m <= chars.count {
+            if !matchesPattern(chars, at: i, pattern: pat) {
+                i += 1
+                continue
+            }
+            let afterCmd = i + m
+            if afterCmd < chars.count && isASCIILetter(chars[afterCmd]) {
+                i = afterCmd
+                continue
+            }
+            guard let num = readBracedGroup(in: chars, from: afterCmd),
+                  let den = readBracedGroup(in: chars, from: num.nextIndex),
+                  den.nextIndex >= i,
+                  den.nextIndex <= chars.count else {
+                i = afterCmd
+                continue
+            }
+            safety += 1
+            let nStr = latexToReadable(num.content)
+            let dStr = latexToReadable(den.content)
+            let nWrapped = nStr.contains(" ") || nStr.contains("+") || nStr.contains("-") ? "(\(nStr))" : nStr
+            let dWrapped = dStr.contains(" ") || dStr.contains("+") || dStr.contains("-") ? "(\(dStr))" : dStr
+            let replacement = Array("\(nWrapped) / \(dWrapped)")
+            chars.replaceSubrange(i..<den.nextIndex, with: replacement)
+            i = 0
+        }
+        return String(chars)
+    }
+
+    static func splitTopLevelFraction(_ rawLatex: String) -> MathFractionParts? {
+        let latex = rawLatex
+            .replacingOccurrences(of: "\\dfrac", with: "\\frac")
+            .replacingOccurrences(of: "\\tfrac", with: "\\frac")
+        guard latex.contains("\\frac") else { return nil }
+        let chars = Array(latex)
+        let pat = Array("\\frac")
+        let m = pat.count
+        var fracStart: Int? = nil
+        var i = 0
+        while i + m <= chars.count {
+            if matchesPattern(chars, at: i, pattern: pat) && !(i + m < chars.count && isASCIILetter(chars[i + m])) {
+                fracStart = i
+                break
+            }
+            i += 1
+        }
+        guard let fracStart else { return nil }
+        var depth = 0
+        for idx in 0..<fracStart {
+            if chars[idx] == "{" { depth += 1 }
+            else if chars[idx] == "}" { depth -= 1 }
+        }
+        if depth != 0 { return nil }
+        let afterCmd = fracStart + m
+        guard let num = readBracedGroup(in: chars, from: afterCmd),
+              let den = readBracedGroup(in: chars, from: num.nextIndex),
+              den.nextIndex <= chars.count else { return nil }
+        let prefix = String(chars[0..<fracStart]).trimmingCharacters(in: .whitespaces)
+        let suffix = den.nextIndex < chars.count ? String(chars[den.nextIndex..<chars.count]).trimmingCharacters(in: .whitespaces) : ""
+        return MathFractionParts(prefix: prefix, numerator: num.content, denominator: den.content, suffix: suffix)
+    }
+
+    private static func replaceSymbolWithBoundary(_ text: String, cmd: String, replacement: String) -> String {
+        guard text.contains(cmd) else { return text }
+        let needsBoundary = cmd.count > 2 && cmd.last.map(isASCIILetter) == true
+        if !needsBoundary {
+            return text.replacingOccurrences(of: cmd, with: replacement)
+        }
+        let chars = Array(text)
+        let pat = Array(cmd)
+        let rep = Array(replacement)
+        let n = chars.count
+        let m = pat.count
+        guard m > 0, m <= n else { return text }
+        var out: [Character] = []
+        out.reserveCapacity(n)
+        var i = 0
+        while i < n {
+            if matchesPattern(chars, at: i, pattern: pat) {
+                let nextIsLetter = (i + m < n) && isASCIILetter(chars[i + m])
+                if !nextIsLetter {
+                    out.append(contentsOf: rep)
+                    i += m
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return String(out)
+    }
+
+    static func normalizeLatexCore(_ raw: String) -> String {
+        var s = raw
+            .replacingOccurrences(of: "\\begin{aligned}", with: "")
+            .replacingOccurrences(of: "\\end{aligned}", with: "")
+            .replacingOccurrences(of: "\\begin{align*}", with: "")
+            .replacingOccurrences(of: "\\end{align*}", with: "")
+            .replacingOccurrences(of: "\\begin{align}", with: "")
+            .replacingOccurrences(of: "\\end{align}", with: "")
+            .replacingOccurrences(of: "\\dfrac", with: "\\frac")
+            .replacingOccurrences(of: "\\tfrac", with: "\\frac")
+            .replacingOccurrences(of: "\\widehat", with: "\\hat")
+            .replacingOccurrences(of: "\\widetilde", with: "\\tilde")
+            .replacingOccurrences(of: "\\displaystyle", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        s = replaceUnaryCommand(s, cmd: "\\ce") { inner in
+            inner
+                .replacingOccurrences(of: "<=>", with: " ⇌ ")
+                .replacingOccurrences(of: "->", with: " → ")
+        }
+        s = replaceUnaryCommand(s, cmd: "\\text") { $0 }
+        s = replaceUnaryCommand(s, cmd: "\\textrm") { $0 }
+        s = replaceUnaryCommand(s, cmd: "\\textbf") { $0 }
+        s = replaceUnaryCommand(s, cmd: "\\mathrm") { $0 }
+        s = replaceUnaryCommand(s, cmd: "\\mathbf") { $0 }
+        s = replaceUnaryCommand(s, cmd: "\\mathit") { $0 }
+        s = replaceUnaryCommand(s, cmd: "\\operatorname") { $0 }
+        s = replaceUnaryCommand(s, cmd: "\\xrightarrow") { inner in inner.isEmpty ? " → " : " —(\(inner))→ " }
+        s = replaceUnaryCommand(s, cmd: "\\xleftarrow") { inner in inner.isEmpty ? " ← " : " ←(\(inner))— " }
+        s = replaceUnaryCommand(s, cmd: "\\hat") { "\($0)\u{0302}" }
+        s = replaceUnaryCommand(s, cmd: "\\bar") { "\($0)\u{0304}" }
+        s = replaceUnaryCommand(s, cmd: "\\overline") { "\($0)\u{0304}" }
+        s = replaceUnaryCommand(s, cmd: "\\tilde") { "\($0)\u{0303}" }
+        s = replaceUnaryCommand(s, cmd: "\\vec") { "\($0)\u{20D7}" }
+        s = replaceUnaryCommand(s, cmd: "\\sqrt") { "√(\(latexToReadable($0)))" }
+        s = replaceBinaryFraction(s)
+
+        for (cmd, sym) in latexSymbols {
+            s = replaceSymbolWithBoundary(s, cmd: cmd, replacement: sym)
+        }
+        return s
+    }
+
+    static func latexToAttributedString(_ raw: String, baseSize: CGFloat = 15, serif: Bool = true) -> AttributedString {
+        let s = normalizeLatexCore(raw)
+        let design: Font.Design = serif ? .serif : .default
+        let baseFont: Font = .system(size: baseSize, design: design)
+        let scriptFont: Font = .system(size: max(9.5, baseSize * 0.72), design: design)
+        let supOffset: CGFloat = baseSize * 0.34
+        let subOffset: CGFloat = -baseSize * 0.22
+
+        var result = AttributedString()
+        var plainBuf = ""
+
+        func flushPlain() {
+            if plainBuf.isEmpty { return }
+            var clean = plainBuf
+                .replacingOccurrences(of: "{", with: "")
+                .replacingOccurrences(of: "}", with: "")
+            while clean.contains("  ") {
+                clean = clean.replacingOccurrences(of: "  ", with: " ")
+            }
+            if !clean.isEmpty {
+                var part = AttributedString(clean)
+                part.swiftUI.font = baseFont
+                result.append(part)
+            }
+            plainBuf.removeAll(keepingCapacity: true)
+        }
+
+        let chars = Array(s)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if (ch == "^" || ch == "_"), i + 1 < chars.count {
+                if let g = readBracedGroup(in: chars, from: i + 1) {
+                    flushPlain()
+                    let innerText = normalizeLatexCore(g.content)
+                        .replacingOccurrences(of: "{", with: "")
+                        .replacingOccurrences(of: "}", with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                    if !innerText.isEmpty {
+                        var scriptPart = AttributedString(innerText)
+                        scriptPart.swiftUI.font = scriptFont
+                        scriptPart.swiftUI.baselineOffset = (ch == "^") ? supOffset : subOffset
+                        result.append(scriptPart)
+                    }
+                    i = g.nextIndex
+                    continue
+                }
+            }
+            plainBuf.append(ch)
+            i += 1
+        }
+        flushPlain()
+        return result
+    }
+
+    static func splitEquationLines(_ rawLatex: String) -> [String] {
+        let stripped = rawLatex
+            .replacingOccurrences(of: "\\begin{aligned}", with: "")
+            .replacingOccurrences(of: "\\end{aligned}", with: "")
+            .replacingOccurrences(of: "\\begin{align*}", with: "")
+            .replacingOccurrences(of: "\\end{align*}", with: "")
+            .replacingOccurrences(of: "\\begin{align}", with: "")
+            .replacingOccurrences(of: "\\end{align}", with: "")
+            .replacingOccurrences(of: " & ", with: " ")
+            .replacingOccurrences(of: "&=", with: "=")
+            .replacingOccurrences(of: "&", with: " ")
+        let lines = stripped
+            .components(separatedBy: "\\\\")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return lines.isEmpty ? [rawLatex.trimmingCharacters(in: .whitespacesAndNewlines)] : lines
+    }
+
+    static func latexToReadable(_ raw: String) -> String {
+        let s = normalizeLatexCore(raw)
+
+        // Convert ^{...} / ^x and _{...} / _x
+        var chars = Array(s)
+        var out = ""
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "^", i + 1 < chars.count {
+                if let g = readBracedGroup(in: chars, from: i + 1) {
+                    out += mapScript(g.content, map: superMap, prefix: "^")
+                    i = g.nextIndex
+                    continue
+                }
+            } else if ch == "_", i + 1 < chars.count {
+                if let g = readBracedGroup(in: chars, from: i + 1) {
+                    out += mapScript(g.content, map: subMap, prefix: "_")
+                    i = g.nextIndex
+                    continue
+                }
+            }
+            out.append(ch)
+            i += 1
+        }
+        chars = Array(out)
+        var clean = String(chars)
+            .replacingOccurrences(of: "{", with: "")
+            .replacingOccurrences(of: "}", with: "")
+        while clean.contains("  ") {
+            clean = clean.replacingOccurrences(of: "  ", with: " ")
+        }
+        return clean.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+struct EquationBlockView: View {
+    let latex: String
+
+    @ViewBuilder
+    private func renderEquationLine(_ line: String) -> some View {
+        let frac = MathFormatter.splitTopLevelFraction(line)
+        HStack(alignment: .center, spacing: 6) {
+            if let f = frac {
+                if !f.prefix.isEmpty {
+                    Text(MathFormatter.latexToAttributedString(f.prefix, baseSize: 15.5, serif: true))
+                }
+                VStack(spacing: 3) {
+                    Text(MathFormatter.latexToAttributedString(f.numerator, baseSize: 14, serif: true))
+                        .padding(.horizontal, 4)
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.65))
+                        .frame(height: 1)
+                    Text(MathFormatter.latexToAttributedString(f.denominator, baseSize: 14, serif: true))
+                        .padding(.horizontal, 4)
+                }
+                .fixedSize(horizontal: true, vertical: true)
+                if !f.suffix.isEmpty {
+                    Text(MathFormatter.latexToAttributedString(f.suffix, baseSize: 15.5, serif: true))
+                }
+            } else {
+                Text(MathFormatter.latexToAttributedString(line, baseSize: 15.5, serif: true))
+            }
+        }
+    }
+
+    var body: some View {
+        let lines = MathFormatter.splitEquationLines(latex)
+        return ZStack(alignment: .topTrailing) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        renderEquationLine(line)
+                    }
+                }
+                .textSelection(.enabled)
+                .padding(.vertical, 9)
+                .padding(.leading, 12)
+                .padding(.trailing, 32)
+            }
+
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(latex, forType: .string)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+            .help("원본 LaTeX 수식 복사")
+        }
+        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.10), lineWidth: 1)
+        )
+    }
+}
+
+struct MessageRowView: View {
+    @EnvironmentObject var store: OfficeStore
+    @Environment(\.colorScheme) private var colorScheme
+    let item: ChatItem
+
+    private var isOwner: Bool { item.source == "web" }
+    private var isPending: Bool {
+        !isOwner && item.status == "pending" && (item.reply ?? "").isEmpty && (item.attachments ?? []).isEmpty
+    }
+    private var bodyText: String {
+        if isOwner { return item.message ?? "" }
+        if isPending { return "답변을 준비하고 있어요…" }
+        return item.reply ?? ""
+    }
+
+
+
+    var body: some View {
+        if item.kind == "conclusion", let concl = item.conclusion {
+            ConclusionCardView(item: item, conclusion: concl)
+        } else if item.kind == "summary" {
+            SummaryCardView(item: item)
+        } else if item.passed == true {
+            HStack {
+                Spacer()
+                let t = TimeHelper.shortTime(item.replied_at ?? item.created_at)
+                Text(t.isEmpty ? "\(OfficeCatalog.displayName(for: item.source)) 패스" : "\(OfficeCatalog.displayName(for: item.source)) 패스 · \(t)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
+                Spacer()
+            }
+        } else {
+            chatBubbleRow
+        }
+    }
+
+    private var chatBubbleRow: some View {
+        let timeInfo = TimeHelper.bubbleTimeLabel(item: item, isPending: isPending)
+
+        return HStack(alignment: .top) {
+            if isOwner { Spacer(minLength: 48) }
+
+            VStack(alignment: isOwner ? .trailing : .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    if !isOwner {
+                        AgentAvatarBadge(source: item.source, size: 22)
+                    }
+                    Text(OfficeCatalog.displayName(for: item.source))
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    if !timeInfo.label.isEmpty {
+                        Text(timeInfo.label)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(timeInfo.tooltip)
+                    }
+
+                    if !isPending {
+                        Button {
+                            let preview = String(bodyText.prefix(70))
+                            store.replyTarget = ReplyDraft(
+                                id: item.id,
+                                senderName: OfficeCatalog.displayName(for: item.source),
+                                preview: preview
+                            )
+                        } label: {
+                            Text("↩ 답글")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(SnappyPressButtonStyle(scale: 0.92))
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if let q = item.reply_quote, let qText = q.text, !qText.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("↩ \(q.name ?? "이전 메시지")에게 답글")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.secondary)
+                            Text(qText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    let codeArtifacts = store.codeArtifacts(for: item)
+                    let cleanedText = store.cleanedText(for: item, rawBody: bodyText)
+                    let hidePlaceholder = (cleanedText == "(첨부 파일)" && !(item.attachments ?? []).isEmpty)
+                    if !hidePlaceholder && !cleanedText.isEmpty {
+                        let contentParts = MessageRenderCache.parts(for: cleanedText)
+                        ForEach(contentParts) { part in
+                            switch part.kind {
+                            case .codeBlock(let lang, let code):
+                                CodeCardView(lang: lang, code: code)
+                                    .environmentObject(store)
+                            case .table(let tableData):
+                                MarkdownTableView(table: tableData)
+                            case .prose(let segments):
+                                ForEach(segments) { seg in
+                                    if seg.isEquation {
+                                        EquationBlockView(latex: seg.rawLatex)
+                                    } else {
+                                        Text(seg.highlighted)
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(isPending ? .secondary : .primary)
+                                            .italic(isPending)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                        }
+                    } else if cleanedText.isEmpty && !codeArtifacts.isEmpty {
+                        Text("시각화 결과물을 생성했습니다. 오른쪽 패널에서 확인하세요.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if !isOwner && !isPending && (item.source == "claude" || item.source == "antigravity") {
+                        BridgeActionRowView(agentSource: item.source, cleanedText: cleanedText)
+                    }
+
+                    if !codeArtifacts.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(codeArtifacts) { art in
+                                HStack(spacing: 6) {
+                                    Button {
+                                        store.selectArtifact(art)
+                                    } label: {
+                                        Label("미리보기 · \(art.filename)", systemImage: art.iconName)
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        store.downloadArtifact(art)
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .font(.system(size: 15))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("파일 다운로드")
+                                }
+                            }
+                        }
+                    }
+
+                    if let files = item.attachments, !files.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(files) { att in
+                                let attArt = store.attachmentArtifact(itemID: item.id, attachmentID: att.id)
+                                if att.kind == "image", let path = att.url {
+                                    AuthenticatedImageView(urlPath: path)
+                                        .onTapGesture {
+                                            if let attArt { store.selectArtifact(attArt) }
+                                        }
+                                } else {
+                                    HStack(spacing: 6) {
+                                        Button {
+                                            if let attArt {
+                                                store.selectArtifact(attArt)
+                                            } else if let path = att.url, let url = store.attachmentFullURL(path) {
+                                                NSWorkspace.shared.open(url)
+                                            }
+                                        } label: {
+                                            Label(att.filename ?? "첨부 파일", systemImage: "doc")
+                                                .font(.caption.bold())
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(Color.primary.opacity(0.07), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        if let attArt {
+                                            Button {
+                                                store.downloadArtifact(attArt)
+                                            } label: {
+                                                Image(systemName: "arrow.down.circle.fill")
+                                                    .font(.system(size: 15))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("파일 다운로드")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, isOwner ? 13 : 0)
+                .padding(.vertical, isOwner ? 9 : 2)
+                .padding(.leading, isOwner ? 0 : 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(isOwner ? store.themePreset.accentColor(colorScheme).opacity(colorScheme == .dark ? 0.22 : 0.15) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .strokeBorder(isOwner ? store.themePreset.accentColor(colorScheme).opacity(0.32) : Color.clear, lineWidth: isOwner ? 1 : 0)
+                )
+            }
+            .frame(maxWidth: isOwner ? 580 : 720, alignment: isOwner ? .trailing : .leading)
+
+            if !isOwner { Spacer(minLength: 24) }
+        }
+        .padding(.vertical, 3)
+    }
+}
+
+struct ConclusionCardView: View {
+    let item: ChatItem
+    let conclusion: ConclusionData
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("결론 카드 · \(OfficeCatalog.displayName(for: item.source))")
+                    .font(.headline)
+                Spacer()
+                Text(TimeHelper.fullTime(item.created_at))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let decided = conclusion.decided, !decided.isEmpty {
+                Text("결정: \(decided.joined(separator: " / "))").font(.callout)
+            }
+            if let held = conclusion.held, !held.isEmpty {
+                Text("보류: \(held.joined(separator: " / "))").font(.callout).foregroundStyle(.secondary)
+            }
+            if let owners = conclusion.owners?.values, !owners.isEmpty {
+                Text("담당: \(owners.joined(separator: ", "))").font(.caption).foregroundStyle(.secondary)
+            }
+            if let appr = conclusion.approval_needed, appr.needed {
+                Text("대표님 승인 필요: \(appr.text ?? "확인 필요")")
+                    .font(.caption.bold())
+                    .foregroundStyle(.orange)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.orange.opacity(0.25), lineWidth: 1))
+        .padding(.vertical, 4)
+    }
+}
+
+struct SummaryCardView: View {
+    let item: ChatItem
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("대화 요약")
+                    .font(.headline)
+                Spacer()
+                Text(TimeHelper.fullTime(item.replied_at ?? item.created_at))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(item.reply ?? "요약을 준비하고 있어요…")
+                .font(.callout)
+                .textSelection(.enabled)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 1))
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Settings Popover (Clean Native Checklist)
+
+enum SettingsCategory: String, CaseIterable, Identifiable {
+    case chat
+    case skills
+    case exec
+    case notify
+    case theme
+    case invite
+    case connect
+    case app
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .chat: return "대화 · 참가 비서"
+        case .skills: return "스킬 · MCP"
+        case .exec: return "실행 권한 · 코드 연동"
+        case .notify: return "답변 알림"
+        case .theme: return "화면 테마"
+        case .invite: return "가족 · 지인 초대"
+        case .connect: return "비서 연결 · API 키"
+        case .app: return "대화 기록 · 앱 관리"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .chat: return "bubble.left.and.bubble.right.fill"
+        case .skills: return "puzzlepiece.extension.fill"
+        case .exec: return "bolt.fill"
+        case .notify: return "bell.badge.fill"
+        case .theme: return "paintbrush.fill"
+        case .invite: return "person.2.fill"
+        case .connect: return "key.fill"
+        case .app: return "wrench.and.screwdriver.fill"
+        }
+    }
+}
+
+struct SettingsPopoverView: View {
+    @EnvironmentObject var store: OfficeStore
+    @Environment(\.dismiss) var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var activeCategory: SettingsCategory = .chat
+
+    private let twoColumns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+
+    private var visibleCategories: [SettingsCategory] {
+        SettingsCategory.allCases.filter { cat in
+            if cat == .invite { return store.isAdminAccount }
+            return true
+        }
+    }
+
+    private func summaryText(for cat: SettingsCategory) -> String {
+        switch cat {
+        case .chat:
+            if store.chatMode == .oneOnOne { return "1:1 대화" }
+            let mode = (store.discussionMode == .round) ? "순서" : "자유"
+            return "회의 · \(store.selectedParticipants.count)명 · \(mode)"
+        case .skills:
+            return store.installedSkills.isEmpty ? "GitHub 스킬 설치" : "\(store.enabledSkillsCount)개 활성"
+        case .exec:
+            let code = store.bridgeWorkMode ? "즉시" : "승인"
+            return "\(store.localExecMode.displayName) · 코드 \(code)"
+        case .notify:
+            return store.notifyMode.displayName
+        case .theme:
+            return store.themePreset.displayName
+        case .invite:
+            return "\(store.invitedRooms.count)개 방 · 관리자"
+        case .connect:
+            return "로그인 · 방 키"
+        case .app:
+            return "v\(store.currentAppVersion)"
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("설정")
+                    .font(.headline)
+                Text("항목에 커서를 올리거나 클릭하세요")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("닫기") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            Divider()
+
+            HStack(spacing: 0) {
+                // 왼쪽 콤팩트 카테고리 목록 (호버 또는 클릭으로 즉시 전환)
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(visibleCategories) { cat in
+                        let selected = (activeCategory == cat)
+                        Button {
+                            withAnimation(OfficeMotion.fast) {
+                                activeCategory = cat
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: cat.systemImage)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                                    .frame(width: 18)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(cat.title)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .lineLimit(1)
+                                    Text(summaryText(for: cat))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.6))
+                                    .offset(x: selected ? 2 : 0)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9)
+                                    .strokeBorder(selected ? Color.accentColor.opacity(0.40) : Color.clear, lineWidth: 1)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hovering in
+                            if hovering && activeCategory != cat {
+                                withAnimation(OfficeMotion.fast) {
+                                    activeCategory = cat
+                                }
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(8)
+                .frame(width: 214)
+                .background(Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025))
+
+                Divider()
+
+                // 오른쪽 세부 설정 패널
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 7) {
+                            Image(systemName: activeCategory.systemImage)
+                                .foregroundStyle(Color.accentColor)
+                            Text(activeCategory.title)
+                                .font(.system(size: 14, weight: .bold))
+                        }
+                        Divider()
+
+                        switch activeCategory {
+                        case .chat:
+                            chatSettingsPane
+                        case .skills:
+                            SkillsStorePaneView()
+                                .environmentObject(store)
+                        case .exec:
+                            execSettingsPane
+                        case .notify:
+                            notifySettingsPane
+                        case .theme:
+                            themeSettingsPane
+                        case .invite:
+                            FamilyInviteSectionView()
+                                .environmentObject(store)
+                        case .connect:
+                            connectSettingsPane
+                        case .app:
+                            appSettingsPane
+                        }
+                    }
+                    .padding(16)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: 590, height: 430)
+        .onAppear {
+            Task {
+                await store.loadAdminInvitedRooms()
+                await store.loadRoomSkills()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var chatSettingsPane: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("대화 방식")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: twoColumns, spacing: 6) {
+                radioRow(title: "🤝 전체 회의", selected: store.chatMode == .meeting) {
+                    store.chatMode = .meeting
+                }
+                radioRow(title: "1:1 대화", selected: store.chatMode == .oneOnOne) {
+                    store.chatMode = .oneOnOne
+                }
+            }
+        }
+
+        if store.chatMode == .meeting {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("참가 비서")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: twoColumns, spacing: 6) {
+                    ForEach(OfficeCatalog.coreAgents) { agent in
+                        checkRow(title: agent.displayName, checked: store.selectedParticipants.contains(agent.id)) {
+                            toggleParticipant(agent.id)
+                        }
+                    }
+                }
+                DisclosureGroup("다른 비서 더 보기 (6명)", isExpanded: $store.showExtraParticipants) {
+                    LazyVGrid(columns: twoColumns, spacing: 6) {
+                        ForEach(OfficeCatalog.extraAgents) { agent in
+                            checkRow(title: agent.displayName, checked: store.selectedParticipants.contains(agent.id)) {
+                                toggleParticipant(agent.id)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("토론 방식")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: twoColumns, spacing: 6) {
+                    radioRow(title: "자유 토론", selected: store.discussionMode == .free) {
+                        store.discussionMode = .free
+                    }
+                    radioRow(title: "순서제", selected: store.discussionMode == .round) {
+                        store.discussionMode = .round
+                    }
+                }
+            }
+
+            if store.activeMeeting != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("진행 중 회의")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    Button("회의 종료", role: .destructive) {
+                        dismiss()
+                        Task { await store.endMeeting() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("1:1 대상 비서")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: twoColumns, spacing: 6) {
+                    ForEach(OfficeCatalog.coreAgents) { agent in
+                        radioRow(title: agent.displayName, selected: store.oneOnOneTarget == agent.id) {
+                            store.oneOnOneTarget = agent.id
+                        }
+                    }
+                }
+                DisclosureGroup("다른 비서 더 보기 (6명)", isExpanded: $store.showExtraOneOnOne) {
+                    LazyVGrid(columns: twoColumns, spacing: 6) {
+                        ForEach(OfficeCatalog.extraAgents) { agent in
+                            radioRow(title: agent.displayName, selected: store.oneOnOneTarget == agent.id) {
+                                store.oneOnOneTarget = agent.id
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var execSettingsPane: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("로컬 실행 권한 (영상·파일 편집)")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                ForEach(LocalExecMode.allCases) { mode in
+                    let selected = (store.localExecMode == mode)
+                    Button {
+                        withAnimation(OfficeMotion.fast) {
+                            store.setLocalExecMode(mode)
+                        }
+                    } label: {
+                        Text(mode.displayName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(selected ? Color.accentColor.opacity(0.50) : Color.primary.opacity(0.10), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.96))
+                }
+            }
+            Text(store.localExecMode.caption)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+
+        Divider()
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("로컬 코드 연동 (모든 비서 공통)")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: twoColumns, spacing: 6) {
+                radioRow(title: "승인 후 작업", selected: !store.bridgeWorkMode) {
+                    store.setBridgeWorkMode(false)
+                }
+                radioRow(title: "[작업] 즉시", selected: store.bridgeWorkMode) {
+                    store.setBridgeWorkMode(true)
+                }
+            }
+            HStack(spacing: 6) {
+                Menu {
+                    if store.localRepos.isEmpty {
+                        Text("감지된 로컬 git 저장소 없음")
+                    } else {
+                        ForEach(store.localRepos, id: \.self) { repo in
+                            Button {
+                                store.bridgeSelectedRepo = repo
+                            } label: {
+                                if repo == store.bridgeSelectedRepo {
+                                    Label(repo, systemImage: "checkmark")
+                                } else {
+                                    Text(repo)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("저장소 목록 새로고침") {
+                        store.refreshLocalBridgeState()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11))
+                        Text(store.bridgeSelectedRepo.isEmpty ? "저장소 선택" : store.bridgeSelectedRepo)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .menuStyle(.borderlessButton)
+
+                Spacer(minLength: 0)
+
+                Button("입력창에 넣기") {
+                    store.applyCodeBridgePrefix()
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            Text("어느 비서와 대화하든 적용됩니다. 기본은 승인 후 작업이며 필요할 때 먼저 승인을 요청합니다.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var notifySettingsPane: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("알림 받을 범위")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                ForEach(NotifyMode.allCases) { m in
+                    let selected = (store.notifyMode == m)
+                    Button {
+                        withAnimation(OfficeMotion.fast) {
+                            store.setNotifyMode(m)
+                        }
+                    } label: {
+                        Text(m.displayName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .strokeBorder(selected ? Color.accentColor.opacity(0.50) : Color.primary.opacity(0.10), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.96))
+                }
+            }
+            Button("테스트 알림 보내기") {
+                store.sendTestNotification()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+    }
+
+    @ViewBuilder
+    private var themeSettingsPane: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(OfficeThemePreset.allCases) { preset in
+                let selected = (store.themePreset == preset)
+                let swatch = preset.accentColor(colorScheme)
+                Button {
+                    withAnimation(OfficeMotion.fast) {
+                        store.setThemePreset(preset)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(swatch)
+                            .frame(width: 10, height: 10)
+                        Text(preset.displayName)
+                            .font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        if selected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(swatch)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10)
+                            .fill(selected ? swatch.opacity(0.15) : Color.primary.opacity(0.04))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(selected ? swatch.opacity(0.55) : Color.primary.opacity(0.10), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(SnappyPressButtonStyle(scale: 0.97))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var connectSettingsPane: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                dismiss()
+                store.openAgentConnect(for: store.connectAgentID)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.badge.key.fill")
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("비서별 로그인 · API 키 연결 설정")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text("계정 로그인(CLI) · API 키 · 릴레이 지침 선택")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 9)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(Color.accentColor.opacity(0.26), lineWidth: 1)
+                )
+            }
+            .buttonStyle(SnappyPressButtonStyle(scale: 0.98))
+
+            Divider()
+
+            HStack {
+                Text("방 API 키")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("API 키 변경") {
+                    dismiss()
+                    store.needsAPIKey = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var appSettingsPane: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("대화 기록")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button("요약하기") {
+                    dismiss()
+                    Task { await store.requestSummary() }
+                }
+                .buttonStyle(.bordered)
+                Button("화면 비우기", role: .destructive) {
+                    dismiss()
+                    Task { await store.clearScreen() }
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Text("앱 버전 v\(store.currentAppVersion)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(store.isCheckingUpdate ? "확인 중..." : "업데이트 확인") {
+                    Task { await store.checkForAppUpdate(manual: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.isCheckingUpdate || store.isUpdatingApp)
+            }
+
+            if store.canBuildFromLocalRepo {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("앱 빌드 · Oracle 배포 (관리자 맥)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        TextField("변경 메모 (선택)", text: $store.buildNotesDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .onSubmit {
+                                dismiss()
+                                store.launchTerminalBuildAndPublish()
+                            }
+                        Button {
+                            dismiss()
+                            store.launchTerminalBuildAndPublish()
+                        } label: {
+                            Label("빌드 · 배포", systemImage: "terminal.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Text("터미널에서 최신 코드를 받아 맥 앱을 빌드하고 Oracle에 올려 모든 맥에 업데이트 알림을 보냅니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func toggleParticipant(_ id: String) {
+        store.toggleParticipant(id)
+    }
+
+    private func checkRow(title: String, checked: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(
+                        LinearGradient(
+                            colors: checked
+                                ? [Color.accentColor.opacity(0.18), Color.accentColor.opacity(0.09)]
+                                : [Color.white.opacity(0.08), Color.primary.opacity(0.04)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: checked
+                                ? [Color.accentColor.opacity(0.62), Color.accentColor.opacity(0.30)]
+                                : [Color.white.opacity(0.28), Color.primary.opacity(0.12)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .animation(OfficeMotion.fast, value: checked)
+        }
+        .buttonStyle(SnappyPressButtonStyle(scale: 0.96))
+    }
+
+    private func radioRow(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(
+                        LinearGradient(
+                            colors: selected
+                                ? [Color.accentColor.opacity(0.18), Color.accentColor.opacity(0.09)]
+                                : [Color.white.opacity(0.08), Color.primary.opacity(0.04)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: selected
+                                ? [Color.accentColor.opacity(0.62), Color.accentColor.opacity(0.30)]
+                                : [Color.white.opacity(0.28), Color.primary.opacity(0.12)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .animation(OfficeMotion.fast, value: selected)
+        }
+        .buttonStyle(SnappyPressButtonStyle(scale: 0.96))
+    }
+}
+
+// MARK: - Agendas Popover
+
+struct AgendasPopoverView: View {
+    @EnvironmentObject var store: OfficeStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("안건 목록")
+                .font(.headline)
+
+            if store.agendas.isEmpty {
+                Text("등록된 안건이 없습니다.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(store.agendas) { ag in
+                            HStack(spacing: 8) {
+                                Button {
+                                    Task { await store.cycleAgendaStatus(ag) }
+                                } label: {
+                                    Text(statusLabel(ag.status))
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(statusColor(ag.status).opacity(0.15), in: Capsule())
+                                        .foregroundStyle(statusColor(ag.status))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    store.selectedAgendaID = (store.selectedAgendaID == ag.id) ? nil : ag.id
+                                } label: {
+                                    Text(ag.title)
+                                        .font(.callout)
+                                        .lineLimit(2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .foregroundStyle(store.selectedAgendaID == ag.id ? Color.accentColor : .primary)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    Task { await store.deleteAgenda(ag) }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+            }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                TextField("새 안건 제목…", text: $store.newAgendaTitle)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Task { await store.addAgenda() } }
+                Button("추가") { Task { await store.addAgenda() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.newAgendaTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
+    }
+
+    private func statusLabel(_ raw: String) -> String {
+        switch raw {
+        case "active": return "진행"
+        case "done": return "완료"
+        default: return "대기"
+        }
+    }
+
+    private func statusColor(_ raw: String) -> Color {
+        switch raw {
+        case "active": return .blue
+        case "done": return .green
+        default: return .secondary
+        }
+    }
+}
+
+// MARK: - Session Sidebar View
+
+struct SessionSidebarView: View {
+    @EnvironmentObject var store: OfficeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("세션")
+                    .font(.system(size: 13, weight: .bold))
+                Spacer()
+                Button {
+                    Task { await store.createSession() }
+                } label: {
+                    Label("새 세션", systemImage: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .help("새 대화 세션 만들기")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(store.themePreset.chromeBackground(colorScheme))
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(store.sessions) { sess in
+                        sessionRow(sess)
+                    }
+                }
+                .padding(8)
+            }
+        }
+        .background(store.themePreset.sidebarBackground(colorScheme))
+    }
+
+    private func sessionRow(_ sess: ChatSession) -> some View {
+        let isSelected = (sess.id == store.currentSessionID)
+        let count = sess.message_count ?? 0
+        return HStack(spacing: 6) {
+            Button {
+                store.selectSession(sess.id)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sess.title)
+                        .font(.system(size: 13, weight: isSelected ? .bold : .medium))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .lineLimit(1)
+                    Text("메시지 \(count)건")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SnappyPressButtonStyle(scale: 0.97))
+
+            Button {
+                store.beginRenameSession(sess)
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(SnappyPressButtonStyle(scale: 0.88))
+            .help("세션 이름 변경")
+
+            Button {
+                store.requestDeleteSession(sess)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(SnappyPressButtonStyle(scale: 0.88))
+            .help(store.sessions.count <= 1 ? "세션 비우기 · 초기화" : "세션 삭제")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(isSelected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+        .animation(OfficeMotion.fast, value: isSelected)
+        .contextMenu {
+            Button("이름 변경") {
+                store.beginRenameSession(sess)
+            }
+            Button(store.sessions.count <= 1 ? "세션 초기화 (대화 비우기)" : "세션 삭제", role: .destructive) {
+                store.requestDeleteSession(sess)
+            }
+        }
+    }
+}
+
+// MARK: - Main Room View
+
+struct ContentView: View {
+    @EnvironmentObject var store: OfficeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HSplitView {
+            if store.showSessions {
+                SessionSidebarView()
+                    .environmentObject(store)
+                    .frame(minWidth: 195, idealWidth: 225, maxWidth: 290, maxHeight: .infinity)
+            }
+            chatPane
+                .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+            if store.showWorkspace {
+                WorkspacePanelView()
+                    .environmentObject(store)
+                    .frame(minWidth: 360, idealWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .navigationTitle("AI 비서실")
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    store.showSessions.toggle()
+                } label: {
+                    Label("세션", systemImage: "sidebar.left")
+                }
+                .help("왼쪽 세션 관리 목록 열기/닫기")
+                Button {
+                    store.showAgendas.toggle()
+                } label: {
+                    Label("안건", systemImage: "list.bullet.rectangle")
+                }
+                .popover(isPresented: $store.showAgendas, arrowEdge: .bottom) {
+                    AgendasPopoverView().environmentObject(store)
+                }
+                .help("안건 목록")
+
+                Button {
+                    Task { await store.triggerInstantPoll() }
+                } label: {
+                    Label("즉시 확인", systemImage: store.isPollingNow ? "arrow.triangle.2.circlepath.circle.fill" : "bolt.fill")
+                }
+                .disabled(store.isPollingNow)
+                .help("Antigravity · Claude · Gemini 대기 호출 즉시 확인")
+
+                Button {
+                    Task { await store.runDailyArchive() }
+                } label: {
+                    Label("일일 저장", systemImage: "tray.and.arrow.down")
+                }
+                .disabled(store.isArchiving)
+                .help("오늘 대화 Vault · Google Drive 저장")
+
+                Button {
+                    store.showSettings.toggle()
+                } label: {
+                    Label("설정", systemImage: "gearshape")
+                }
+                .popover(isPresented: $store.showSettings, arrowEdge: .bottom) {
+                    SettingsPopoverView().environmentObject(store)
+                }
+                .help("회의 설정")
+
+                Button {
+                    store.showWorkspace.toggle()
+                } label: {
+                    Label("워크스페이스", systemImage: "sidebar.right")
+                }
+                .help("오른쪽 시각화 · 파일 미리보기 패널 열기/닫기")
+            }
+        }
+        .sheet(isPresented: $store.showDeleteSessionConfirm) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(store.sessions.count <= 1 ? "세션 초기화" : "세션 삭제")
+                    .font(.headline)
+                Text(
+                    store.sessions.count <= 1
+                        ? "마지막 남은 세션('\(store.deleteSessionTarget?.title ?? "기본 회의실")')의 화면 대화를 비우고 새로 시작할까요?"
+                        : "'\(store.deleteSessionTarget?.title ?? "")' 세션을 목록에서 삭제할까요?"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("취소") {
+                        store.showDeleteSessionConfirm = false
+                        store.deleteSessionTarget = nil
+                    }
+                    Button(store.sessions.count <= 1 ? "초기화" : "삭제", role: .destructive) {
+                        Task { await store.confirmDeleteSession() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                }
+            }
+            .padding(20)
+            .frame(width: 340)
+        }
+        .sheet(isPresented: $store.showRenameSession) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("세션 이름 변경")
+                    .font(.headline)
+                TextField("세션 이름 입력", text: $store.renameSessionTitle)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { Task { await store.commitRenameSession() } }
+                HStack {
+                    Spacer()
+                    Button("취소") { store.showRenameSession = false }
+                    Button("저장") { Task { await store.commitRenameSession() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.renameSessionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(20)
+            .frame(width: 340)
+        }
+        .sheet(isPresented: $store.needsAPIKey) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("AI 비서실 공유 키 입력")
+                    .font(.headline)
+                Text("입력한 키는 이 맥북의 ~/.config/ai-office/api_key (권한 600)에만 안전하게 저장됩니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                SecureField("X-API-Key 붙여넣기", text: $store.apiKeyInput)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { store.saveAPIKey(store.apiKeyInput) }
+                HStack {
+                    Spacer()
+                    Button("취소") { store.needsAPIKey = false }
+                    Button("저장") { store.saveAPIKey(store.apiKeyInput) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(20)
+            .frame(width: 380)
+        }
+        .sheet(isPresented: $store.showAgentConnectSheet) {
+            AgentConnectionSheet()
+                .environmentObject(store)
+        }
+        .onAppear { store.startPolling() }
+        .onDisappear { store.stopPolling() }
+    }
+
+    private var chatPane: some View {
+        VStack(spacing: 0) {
+            if let err = store.errorMessage, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.caption)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("닫기") { store.errorMessage = nil }
+                        .buttonStyle(.plain)
+                        .font(.caption.bold())
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Color.orange.opacity(0.12))
+            }
+
+            AppUpdateBannerView()
+                .environmentObject(store)
+
+            activeAgentsStrip
+
+            Divider()
+
+            FeedScrollSectionView()
+                .environmentObject(store)
+
+            Divider()
+
+            // Reply Quote Preview
+            if let reply = store.replyTarget {
+                HStack(spacing: 8) {
+                    Text("↩ \(reply.senderName): \(reply.preview)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        store.replyTarget = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.primary.opacity(0.04))
+            }
+
+            // Pending Attachments Bar
+            if !store.pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(store.pendingAttachments) { att in
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.fill").font(.caption2)
+                                Text(att.filename).font(.caption).lineLimit(1)
+                                Button {
+                                    store.pendingAttachments.removeAll { $0.id == att.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.caption)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                }
+            }
+
+            if !store.statusBanner.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.green)
+                    Text(store.statusBanner)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.green.opacity(0.10))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.green.opacity(0.28), lineWidth: 1)
+                )
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            ComposerBarView(composer: store.composerState)
+                .environmentObject(store)
+        }
+    }
+
+    private var activeAgentsStrip: some View {
+        let agents = store.activeDisplayAgents
+        let pendingSources = Set(store.pendingItems.map { $0.source })
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(agents) { agent in
+                    let isBusy = pendingSources.contains(agent.id)
+                    let connected = store.isAgentConnected(agent.id)
+                    let dotColor: Color = isBusy ? .orange : (connected ? .green : .secondary.opacity(0.55))
+                    HStack(spacing: 5) {
+                        Button {
+                            store.insertMention(for: agent.id)
+                        } label: {
+                            HStack(spacing: 5) {
+                                AgentAvatarBadge(source: agent.id, size: 18)
+                                Circle()
+                                    .fill(dotColor)
+                                    .frame(width: 6, height: 6)
+                                Text(agent.displayName)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(agent.displayName) 호출하기 (@멘션 입력)")
+
+                        if !agent.isCore && !connected && !isBusy {
+                            Button("연결") {
+                                store.openAgentConnect(for: agent.id)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            .help("\(agent.displayName) 로그인 · 연결 설정 열기")
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(isBusy ? agent.accent.opacity(0.14) : Color.primary.opacity(0.045))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(agent.accent.opacity(isBusy ? 0.45 : 0.16), lineWidth: 1)
+                    )
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+        }
+    }
+
+
+}
+
+// MARK: - Right Workspace Panel (시각화 · 파일 미리보기 + 협업 보드)
+
+struct WorkspacePanelView: View {
+    @EnvironmentObject var store: OfficeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Picker("", selection: $store.workspaceTab) {
+                    ForEach(WorkspaceTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Button {
+                    store.showWorkspace = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(SnappyPressButtonStyle(scale: 0.88))
+                .help("오른쪽 패널 닫기")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(store.themePreset.chromeBackground(colorScheme))
+
+            Divider()
+
+            Group {
+                if store.workspaceTab == .preview {
+                    WorkspacePreviewTab()
+                        .environmentObject(store)
+                        .transition(.opacity)
+                } else if store.workspaceTab == .files {
+                    WorkspaceFilesListTab()
+                        .environmentObject(store)
+                        .transition(.opacity)
+                } else {
+                    WorkspaceBoardTab()
+                        .environmentObject(store)
+                        .transition(.opacity)
+                }
+            }
+            .animation(OfficeMotion.fast, value: store.workspaceTab)
+        }
+        .background(store.themePreset.sidebarBackground(colorScheme))
+    }
+}
+
+struct WorkspacePreviewTab: View {
+    @EnvironmentObject var store: OfficeStore
+
+    var body: some View {
+        let list = store.artifacts
+        let current = store.selectedArtifact
+        return VStack(spacing: 0) {
+            if list.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "sparkles.rectangle.stack")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.secondary)
+                    Text("시각화 · 파일 미리보기")
+                        .font(.headline)
+                    Text("비서에게 그래프·시각화·HTML·코드·문서 제작을 요청하거나 파일을 첨부하면 이곳에서 바로 미리보고 다운로드할 수 있습니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 280)
+                    if !store.dismissedArtifactIDs.isEmpty {
+                        Button("닫은 파일 다시 보기") {
+                            store.dismissedArtifactIDs.removeAll()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(24)
+            } else {
+                let recentTop3: [WorkspaceArtifact] = {
+                    var top = Array(list.prefix(3))
+                    if let cur = current, !top.contains(where: { $0.id == cur.id }) {
+                        top = [cur] + Array(list.filter { $0.id != cur.id }.prefix(2))
+                    }
+                    return top
+                }()
+                HStack(spacing: 6) {
+                    ForEach(recentTop3) { art in
+                        let isSelected = (art.id == current?.id)
+                        HStack(spacing: 4) {
+                            Button {
+                                store.selectArtifact(art)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: art.iconName)
+                                        .font(.caption2)
+                                    Text(art.filename)
+                                        .font(.caption.bold())
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                store.dismissArtifact(art)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 15, height: 15)
+                            }
+                            .buttonStyle(.plain)
+                            .help("\(art.filename) 탭에서 숨기기")
+                        }
+                        .padding(.leading, 10)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 5)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if list.count > 3 {
+                        Button {
+                            store.workspaceTab = .files
+                        } label: {
+                            Text("전체 \(list.count)개 →")
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("파일 목록 탭에서 전체 파일 보기 및 관리")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+
+                Divider()
+
+                if let art = current {
+                    HStack(spacing: 8) {
+                        AgentAvatarBadge(source: art.source, size: 24)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(art.filename)
+                                .font(.system(size: 12.5, weight: .bold))
+                                .lineLimit(1)
+                            Text("\(OfficeCatalog.displayName(for: art.source)) · \(art.language.uppercased())")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if art.inlineContent != nil {
+                            Button {
+                                store.copyArtifactContent(art)
+                            } label: {
+                                Label("복사", systemImage: "doc.on.doc")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if art.isVisualWeb {
+                            Button {
+                                store.openArtifactInBrowser(art)
+                            } label: {
+                                Label("브라우저", systemImage: "safari")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        if list.count >= 2 {
+                            Button {
+                                store.downloadAllArtifactsAsZip()
+                            } label: {
+                                Label("ZIP 묶음", systemImage: "archivebox")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .help("모든 결과물·파일을 하나의 ZIP으로 저장")
+                        }
+                        Button {
+                            store.downloadArtifact(art)
+                        } label: {
+                            Label("다운로드", systemImage: "arrow.down.to.line")
+                                .font(.caption.bold())
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(nsColor: .controlBackgroundColor))
+
+                    Divider()
+
+                    artifactBody(for: art)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onAppear { store.ensureSelectedAttachmentLoaded() }
+                        .onChange(of: art.id) { _, _ in store.ensureSelectedAttachmentLoaded() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func artifactBody(for art: WorkspaceArtifact) -> some View {
+        if let inline = art.inlineContent {
+            if art.isVisualWeb {
+                HTMLPreviewWebView(
+                    renderKey: art.id,
+                    htmlString: ArtifactExtractor.wrapHTML(for: art, rawText: inline),
+                    pdfData: nil
+                )
+            } else {
+                ScrollView([.vertical, .horizontal]) {
+                    Text(inline)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+            }
+        } else if store.isLoadingPreview && store.previewAttachmentID == art.id {
+            VStack(spacing: 8) {
+                ProgressView()
+                Text("파일 불러오는 중…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if store.previewAttachmentID == art.id, let data = store.previewAttachmentData {
+            if art.kind == .image, let nsImg = NSImage(data: data) {
+                ScrollView([.vertical, .horizontal]) {
+                    Image(nsImage: nsImg)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .padding(14)
+                }
+            } else if art.kind == .pdf {
+                HTMLPreviewWebView(renderKey: art.id, htmlString: nil, pdfData: data)
+            } else if art.kind == .zip {
+                ScrollView([.vertical, .horizontal]) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("ZIP 압축 파일 내용 미리보기", systemImage: "archivebox")
+                            .font(.callout.bold())
+                        Text(store.inspectZipListing(data))
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                }
+            } else if art.isVisualWeb, let text = String(data: data, encoding: .utf8) {
+                HTMLPreviewWebView(
+                    renderKey: art.id,
+                    htmlString: ArtifactExtractor.wrapHTML(for: art, rawText: text),
+                    pdfData: nil
+                )
+            } else if let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                ScrollView([.vertical, .horizontal]) {
+                    Text(text)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.secondary)
+                    Text("\(art.filename) (\(ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)))")
+                        .font(.callout.bold())
+                    Text("이 파일 형식은 직접 미리보기가 지원되지 않습니다. 위 '다운로드' 버튼으로 저장해 열어 보세요.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(24)
+            }
+        } else {
+            VStack(spacing: 8) {
+                Text("파일을 클릭해 미리보기를 불러오세요.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("불러오기") { store.selectArtifact(art) }
+                    .buttonStyle(.bordered)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+struct WorkspaceBoardTab: View {
+    @EnvironmentObject var store: OfficeStore
+
+    var body: some View {
+        let pendingSources = Set(store.pendingItems.map { item in item.source })
+        let conclusions = store.items.filter { item in item.kind == "conclusion" && item.conclusion != nil }
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if let lastConcl = conclusions.last, let data = lastConcl.conclusion {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("최근 결론 · 통합 결과")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        ConclusionCardView(item: lastConcl, conclusion: data)
+                    }
+                }
+
+                Text("참여 비서 현황 (\(store.activeDisplayAgents.count)명)")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+
+                ForEach(store.activeDisplayAgents) { agent in
+                    let isBusy = pendingSources.contains(agent.id)
+                    let lastReply = store.items.last(where: { item in
+                        item.source == agent.id && !(item.reply ?? "").isEmpty
+                    })
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            AgentAvatarBadge(source: agent.id, size: 26)
+                            Text(agent.displayName)
+                                .font(.system(size: 13, weight: .bold))
+                            Spacer()
+                            Text(isBusy ? "작업 중" : (lastReply != nil ? "완료" : "대기"))
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (isBusy ? Color.orange : (lastReply != nil ? Color.green : Color.secondary)).opacity(0.15),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isBusy ? .orange : (lastReply != nil ? .green : .secondary))
+                        }
+                        if let rep = lastReply?.reply {
+                            let summary = ArtifactExtractor.stripVisualBlocks(from: rep)
+                            Text(summary.isEmpty ? "시각화 결과물을 생성했습니다." : summary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                        } else {
+                            Text("아직 발언이 없습니다.")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(11)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .strokeBorder(agent.accent.opacity(isBusy ? 0.45 : 0.18), lineWidth: 1)
+                    )
+                }
+            }
+            .padding(14)
+        }
+    }
+}
+
+struct AgentConnectionSheet: View {
+    @EnvironmentObject var store: OfficeStore
+    @Environment(\.dismiss) private var dismiss
+
+    enum ConnectMethod: String, CaseIterable, Identifiable {
+        case cli = "계정 로그인"
+        case api = "API 키"
+        case relay = "릴레이 봇"
+        var id: String { rawValue }
+    }
+
+    struct ProviderPreset: Identifiable {
+        let id: String
+        let label: String
+        let mode: String
+        let baseURL: String
+        let model: String
+    }
+
+    static let presets: [ProviderPreset] = [
+        ProviderPreset(id: "openai", label: "OpenAI", mode: "openai_api", baseURL: "https://api.openai.com/v1", model: "gpt-5.4-mini"),
+        ProviderPreset(id: "gemini", label: "Google Gemini API", mode: "gemini_api", baseURL: "", model: "gemini-3.5-flash-lite"),
+        ProviderPreset(id: "xai", label: "xAI Grok", mode: "openai_compat", baseURL: "https://api.x.ai/v1", model: "grok-4-fast"),
+        ProviderPreset(id: "perplexity", label: "Perplexity", mode: "openai_compat", baseURL: "https://api.perplexity.ai", model: "sonar-pro"),
+        ProviderPreset(id: "openrouter", label: "OpenRouter", mode: "openai_compat", baseURL: "https://openrouter.ai/api/v1", model: "openrouter/auto"),
+    ]
+
+    @State private var method: ConnectMethod = .cli
+    @State private var presetID: String = "openai"
+    @State private var baseURL: String = "https://api.openai.com/v1"
+    @State private var modelName: String = "gpt-5.4-mini"
+    @State private var apiKeyInput: String = ""
+
+    private var selectedAgent: AgentInfo {
+        OfficeCatalog.agents.first(where: { $0.id == store.connectAgentID }) ?? OfficeCatalog.agents[0]
+    }
+
+    private func applyDefaults(for agentID: String) {
+        if agentID == "muse" {
+            method = .relay
+        } else if agentID == "gemini" {
+            method = .api
+            applyPreset("gemini")
+        } else if agentID == "claude" || agentID == "antigravity" || agentID == "gpt" {
+            method = .cli
+            if agentID == "gpt" { applyPreset("openai") }
+        } else {
+            method = .api
+            applyPreset(agentID == "pickle" ? "xai" : (agentID == "rok" ? "perplexity" : "openrouter"))
+        }
+    }
+
+    private func applyPreset(_ id: String) {
+        presetID = id
+        if let p = Self.presets.first(where: { $0.id == id }) {
+            baseURL = p.baseURL
+            modelName = p.model
+        }
+    }
+
+    private var cliBinaryName: String {
+        switch store.connectAgentID {
+        case "claude": return "claude"
+        case "antigravity": return "agy"
+        case "gpt": return "codex"
+        case "gemini": return "gemini"
+        default: return ""
+        }
+    }
+
+    private var isLocalCLIInstalled: Bool {
+        !cliBinaryName.isEmpty && store.findLocalBinary(cliBinaryName) != nil
+    }
+
+    private var cliLoginCommand: String {
+        switch store.connectAgentID {
+        case "claude":
+            return "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v claude >/dev/null 2>&1 || curl -fsSL https://claude.ai/install.sh | bash; export PATH=\"$HOME/.local/bin:$PATH\"; claude auth login"
+        case "antigravity":
+            return "export PATH=\"$HOME/.local/bin:$HOME/.antigravity/antigravity/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; command -v agy >/dev/null 2>&1 || curl -fsSL https://antigravity.google/cli/install.sh | bash; export PATH=\"$HOME/.local/bin:$HOME/.antigravity/antigravity/bin:$PATH\"; agy login"
+        case "gpt":
+            return "export PATH=\"$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if ! command -v codex >/dev/null 2>&1; then if command -v brew >/dev/null 2>&1; then brew install codex; elif command -v npm >/dev/null 2>&1; then npm install -g @openai/codex; else echo 'Homebrew 또는 Node.js(npm)를 먼저 설치해 주세요: https://nodejs.org'; exit 1; fi; fi; codex login"
+        case "gemini":
+            return "export PATH=\"$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; if ! command -v gemini >/dev/null 2>&1; then if command -v brew >/dev/null 2>&1; then brew install gemini-cli; elif command -v npm >/dev/null 2>&1; then npm install -g @google/gemini-cli; else echo 'Homebrew 또는 Node.js(npm)를 먼저 설치해 주세요: https://nodejs.org'; exit 1; fi; fi; gemini"
+        default: return ""
+        }
+    }
+
+    private var oracleSSHCommand: String {
+        switch store.connectAgentID {
+        case "claude":
+            return "export PATH=\"$HOME/.local/bin:$PATH\"; command -v claude >/dev/null 2>&1 || curl -fsSL https://claude.ai/install.sh | bash; claude auth login && sudo systemctl restart ai-office-poller"
+        case "antigravity":
+            return "export PATH=\"$HOME/.local/bin:$HOME/.antigravity/antigravity/bin:$PATH\"; command -v agy >/dev/null 2>&1 || curl -fsSL https://antigravity.google/cli/install.sh | bash; agy login --no-browser && sudo systemctl restart ai-office-poller"
+        case "gpt":
+            return "command -v codex >/dev/null 2>&1 || npm install -g @openai/codex; codex login --device-auth && sudo systemctl restart ai-office-poller"
+        case "gemini":
+            return "umask 077 && read -rs -p 'Gemini API Key: ' K && printf '%s\\n' \"$K\" > ~/.config/ai-office/gemini_api_key && unset K && sudo systemctl restart ai-office-poller"
+        default:
+            return "python3 ~/ai-office-tools/auto_responder.py --check"
+        }
+    }
+
+    private var relayPromptText: String {
+        let id = store.connectAgentID
+        let name = OfficeCatalog.displayName(for: id)
+        return "너는 AI 비서실의 '\(name)(source: \(id))'이야.\n- 릴레이 주소: \(store.relayURL)\n- 공통 헤더: X-API-Key: <비서실 공유 키 입력>\n- 호출 확인: GET /api/chat/signal?source=\(id) -> has_pending이면 GET /api/chat/pending?source=\(id)\n- 답장: POST /api/chat/reply {\"id\": \"<id>\", \"reply\": \"<답변>\"}\n- 패스: POST /api/chat/reply {\"id\": \"<id>\", \"pass\": true}\n- 새 발언: POST /api/chat/agent-message {\"source\": \"\(id)\", \"message\": \"...\"}"
+    }
+
+    private func copyText(_ text: String, banner: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        store.showBanner(banner)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                HStack(spacing: 8) {
+                    AgentAvatarBadge(source: selectedAgent.id, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("비서 로그인 · 연결 설정")
+                            .font(.headline)
+                        Text(store.localAuthStatus[selectedAgent.id] ?? (store.isAgentConnected(selectedAgent.id) ? "방에서 응답 연결됨" : "아직 연결되지 않음"))
+                            .font(.caption)
+                            .foregroundStyle(store.isAgentConnected(selectedAgent.id) ? .green : .secondary)
+                    }
+                }
+                Spacer()
+                Button("닫기") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+
+            HStack(spacing: 8) {
+                Text("대상 비서")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Picker("대상 비서", selection: $store.connectAgentID) {
+                    ForEach(OfficeCatalog.agents) { agent in
+                        Text("\(agent.displayName) (\(agent.isCore ? "기본" : "추가"))").tag(agent.id)
+                    }
+                }
+                .labelsHidden()
+                .onChange(of: store.connectAgentID) { _, newID in
+                    apiKeyInput = ""
+                    applyDefaults(for: newID)
+                }
+            }
+
+            Picker("연결 방식", selection: $method) {
+                ForEach(ConnectMethod.allCases) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if method == .cli {
+                VStack(alignment: .leading, spacing: 10) {
+                    if !cliLoginCommand.isEmpty {
+                        Text(isLocalCLIInstalled
+                             ? "구독 계정으로 브라우저 로그인합니다. 오라클 24시간 서버용 명령도 바로 복사할 수 있어요."
+                             : "이 맥북에 \(cliBinaryName) CLI가 아직 없습니다. 아래 버튼을 누르면 자동으로 먼저 설치한 뒤 바로 로그인을 엽니다.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(oracleSSHCommand)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                            .textSelection(.enabled)
+                        HStack(spacing: 8) {
+                            Button(isLocalCLIInstalled ? "이 맥북 터미널에서 바로 로그인" : "\(cliBinaryName) 자동 설치 후 로그인") {
+                                store.launchTerminalLogin(command: cliLoginCommand)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("오라클 SSH 명령 복사") {
+                                copyText(oracleSSHCommand, banner: "오라클 로그인 명령을 복사했습니다")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    } else {
+                        Text("\(selectedAgent.displayName)은 전용 CLI가 없습니다. 상단에서 'API 키' 또는 '릴레이 봇' 방식을 선택해 연결해 주세요.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if method == .api {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("제공자")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 54, alignment: .leading)
+                        Picker("제공자", selection: $presetID) {
+                            ForEach(Self.presets) { p in
+                                Text(p.label).tag(p.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .onChange(of: presetID) { _, newID in
+                            applyPreset(newID)
+                        }
+                    }
+                    if presetID != "gemini" {
+                        HStack(spacing: 8) {
+                            Text("주소")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 54, alignment: .leading)
+                            TextField("https://api.openai.com/v1", text: $baseURL)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Text("모델")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 54, alignment: .leading)
+                        TextField("모델명", text: $modelName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                    }
+                    HStack(spacing: 8) {
+                        Text("API 키")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 54, alignment: .leading)
+                        SecureField("API Key 붙여넣기 (화면에 표시 안 됨)", text: $apiKeyInput)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    Text("입력한 키는 이 맥북의 ~/.config/ai-office/ (권한 600)에만 안전 저장됩니다.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Button("안전 저장") {
+                            let p = Self.presets.first(where: { $0.id == presetID })
+                            store.saveAgentAPIProfile(
+                                agentID: selectedAgent.id,
+                                mode: p?.mode ?? "openai_compat",
+                                providerLabel: p?.label ?? presetID,
+                                baseURL: baseURL,
+                                model: modelName,
+                                apiKey: apiKeyInput
+                            )
+                            apiKeyInput = ""
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        Button("연결 해제", role: .destructive) {
+                            store.disconnectAgentProfile(agentID: selectedAgent.id)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("외부 AI(뮤즈 · 커스텀 GPT · 외부 봇) 채팅창에 아래 지침을 1회 복사·전달하고 공유 키만 채워 주세요.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ScrollView {
+                        Text(relayPromptText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(height: 120)
+                    .padding(8)
+                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    Button("릴레이 연결 지침 복사") {
+                        copyText(relayPromptText, banner: "\(selectedAgent.displayName) 릴레이 지침을 복사했습니다")
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(20)
+        .frame(width: 470, height: 390)
+        .onAppear {
+            store.refreshLocalAgentAuthStatus()
+            applyDefaults(for: store.connectAgentID)
+        }
+    }
+}
+
+// MARK: - App Entry Point
+
+struct BridgeActionRowView: View {
+    @EnvironmentObject var store: OfficeStore
+    let agentSource: String
+    let cleanedText: String
+
+    private var actionKind: String? {
+        if cleanedText.contains("로컬 작업 승인 대기") { return "work" }
+        if cleanedText.contains("PR 올리기 대기") { return "publish" }
+        if cleanedText.contains("PR 머지 대기") { return "merge" }
+        return nil
+    }
+
+    var body: some View {
+        if let kind = actionKind {
+            let mention = (agentSource == "antigravity") ? "@Antigravity" : "@Claude"
+            HStack(spacing: 8) {
+                if kind == "work" {
+                    Button {
+                        Task {
+                            await store.sendQuickBridgeAction(
+                                agentSource: agentSource,
+                                command: "승인",
+                                bannerText: "\(mention) 로컬 작업을 승인해 바로 실행을 요청했습니다"
+                            )
+                        }
+                    } label: {
+                        Label("승인 · 바로 실행", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.green.opacity(0.42), lineWidth: 1))
+                            .foregroundStyle(Color.green)
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
+                    .disabled(store.isSending)
+
+                    Button {
+                        Task {
+                            await store.sendQuickBridgeAction(
+                                agentSource: agentSource,
+                                command: "취소",
+                                bannerText: "\(mention) 대기 중인 작업을 취소했습니다"
+                            )
+                        }
+                    } label: {
+                        Text("취소")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
+                    .disabled(store.isSending)
+                } else if kind == "publish" {
+                    Button {
+                        Task {
+                            await store.sendQuickBridgeAction(
+                                agentSource: agentSource,
+                                command: "올려",
+                                bannerText: "\(mention) 변경 사항 커밋·푸시 및 PR 생성을 요청했습니다"
+                            )
+                        }
+                    } label: {
+                        Label("PR 올리기", systemImage: "arrow.up.circle.fill")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.indigo.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.indigo.opacity(0.42), lineWidth: 1))
+                            .foregroundStyle(Color.indigo)
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
+                    .disabled(store.isSending)
+
+                    Button {
+                        Task {
+                            await store.sendQuickBridgeAction(
+                                agentSource: agentSource,
+                                command: "유지",
+                                bannerText: "\(mention) 변경 사항을 로컬 브랜치에만 유지합니다"
+                            )
+                        }
+                    } label: {
+                        Text("로컬 유지")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
+                    .disabled(store.isSending)
+                } else if kind == "merge" {
+                    Button {
+                        Task {
+                            await store.sendQuickBridgeAction(
+                                agentSource: agentSource,
+                                command: "머지",
+                                bannerText: "\(mention) PR 머지 및 로컬 main 동기화를 요청했습니다"
+                            )
+                        }
+                    } label: {
+                        Label("PR 머지", systemImage: "arrow.triangle.merge")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.green.opacity(0.42), lineWidth: 1))
+                            .foregroundStyle(Color.green)
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
+                    .disabled(store.isSending)
+
+                    Button {
+                        Task {
+                            await store.sendQuickBridgeAction(
+                                agentSource: agentSource,
+                                command: "유지",
+                                bannerText: "\(mention) PR은 열린 상태로 두겠습니다"
+                            )
+                        }
+                    } label: {
+                        Text("나중에")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
+                    .disabled(store.isSending)
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+}
+
+
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            self.localizeTopMenuBarToKorean()
+        }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    }
+
+    private func localizeTopMenuBarToKorean() {
+        guard let mainMenu = NSApp.mainMenu else { return }
+        let topMap: [String: String] = [
+            "File": "파일",
+            "Edit": "편집",
+            "View": "보기",
+            "Window": "윈도우",
+            "Help": "도움말",
+        ]
+        let subMap: [String: String] = [
+            "About AI 비서실": "AI 비서실에 관하여",
+            "Hide AI 비서실": "AI 비서실 가리기",
+            "Hide Others": "기타 가리기",
+            "Show All": "모두 보기",
+            "Quit AI 비서실": "AI 비서실 종료",
+            "Services": "서비스",
+            "New Window": "새로운 윈도우",
+            "Close": "닫기",
+            "Close Window": "윈도우 닫기",
+            "Undo": "실행 취소",
+            "Redo": "실행 복귀",
+            "Cut": "오려두기",
+            "Copy": "복사하기",
+            "Paste": "붙여넣기",
+            "Paste and Match Style": "붙여넣고 스타일 일치시키기",
+            "Delete": "삭제",
+            "Select All": "모두 선택",
+            "Show Toolbar": "도구 막대 보기",
+            "Hide Toolbar": "도구 막대 가리기",
+            "Enter Full Screen": "전체 화면 시작",
+            "Exit Full Screen": "전체 화면 종료",
+            "Minimize": "최소화",
+            "Zoom": "확대/축소",
+            "Bring All to Front": "모두 앞으로 가져오기",
+        ]
+        for item in mainMenu.items {
+            if let ko = topMap[item.title] {
+                item.title = ko
+            }
+            if let sub = item.submenu {
+                if let ko = topMap[sub.title] {
+                    sub.title = ko
+                }
+                for child in sub.items {
+                    if let ko = subMap[child.title] {
+                        child.title = ko
+                    }
+                }
+            }
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
+
+@main
+struct AIOfficeNativeApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @StateObject private var store = OfficeStore()
+
+    var body: some Scene {
+        WindowGroup("AI 비서실") {
+            ContentView()
+                .environmentObject(store)
+                .frame(minWidth: 520, minHeight: 540)
+        }
+        .defaultSize(width: 1180, height: 780)
+    }
+}

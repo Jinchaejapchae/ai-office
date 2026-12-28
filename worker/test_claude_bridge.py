@@ -1,0 +1,707 @@
+"""Offline unit tests for Claude <-> Claude Code Stage 1 + Stage 2 bridge."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent
+
+
+def _load(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, TOOLS_DIR / filename)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+bridge = _load("test_claude_bridge_mod", "claude_bridge.py")
+office_cli = _load("test_office_bridge_mod", "office_bridge.py")
+poller = _load("test_poller_bridge_mod", "poller.py")
+responder = _load("test_responder_bridge_mod", "auto_responder.py")
+
+
+def _make_git_repo(root: Path, name: str) -> Path:
+    repo = root / name
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+    return repo
+
+
+def _make_fake_claude(tmp_path: Path, *, mode: str = "normal") -> tuple[Path, Path]:
+    """Create an executable fake `claude` CLI that logs argv/cwd and emits JSON output."""
+    log_file = tmp_path / "claude_calls.jsonl"
+    script = tmp_path / "fake-claude"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+log = Path({str(log_file)!r})
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+entry = {{"args": args, "cwd": os.getcwd(), "prompt_len": len(prompt)}}
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry, ensure_ascii=False) + "\\n")
+
+mode = {mode!r}
+if mode == "fail_resume_once" and "--resume" in args:
+    sys.stderr.write("session not found\\n")
+    sys.exit(1)
+
+if mode == "edit_file":
+    Path("README.md").write_text("# Demo\\nupdated by claude\\n", encoding="utf-8")
+
+sid = "sess-resumed-2" if "--resume" in args else "sess-initial-1"
+print(json.dumps({{"result": "클로드 응답 완료", "session_id": sid}}, ensure_ascii=False))
+""",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, log_file
+
+
+def test_stage1_session_continuity_and_resume_fallback(tmp_path):
+    fake_claude, log_file = _make_fake_claude(tmp_path, mode="normal")
+    sessions_file = tmp_path / "claude_sessions.json"
+    workdir = tmp_path / "workdir"
+
+    item = {"id": "m1", "source": "claude", "room": "lee", "session_id": "alpha", "answer_to": ["안녕 클로드"]}
+    out1 = bridge.run_claude_linked(
+        str(fake_claude), item, "SYS", "USER1",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    assert out1 == "클로드 응답 완료"
+    saved = bridge.load_sessions(sessions_file)
+    assert saved["lee:alpha:general"]["claude_session_id"] == "sess-initial-1"
+
+    # Second turn reuses --resume sess-initial-1 AND repeats --disallowedTools
+    out2 = bridge.run_claude_linked(
+        str(fake_claude), {**item, "id": "m2"}, "SYS", "USER2",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    assert out2 == "클로드 응답 완료"
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert "--resume" not in calls[0]["args"]
+    assert "--resume" in calls[1]["args"]
+    assert "sess-initial-1" in calls[1]["args"]
+    assert "--disallowedTools" in calls[1]["args"]
+    assert "--permission-mode" in calls[1]["args"]
+
+    # Stale resume failure transparently retries fresh
+    retry_dir = tmp_path / "retry"
+    retry_dir.mkdir(exist_ok=True)
+    fake_fail, log_fail = _make_fake_claude(retry_dir, mode="fail_resume_once")
+    out3 = bridge.run_claude_linked(
+        str(fake_fail), {**item, "id": "m3"}, "SYS", "USER3",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    assert out3 == "클로드 응답 완료"
+    fail_calls = [json.loads(line) for line in log_fail.read_text(encoding="utf-8").splitlines()]
+    assert len(fail_calls) == 2
+    assert "--resume" in fail_calls[0]["args"]
+    assert "--resume" not in fail_calls[1]["args"]
+
+
+def test_stage1_readonly_repo_attaches_add_dir_and_protects_vault(tmp_path):
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    cc = _make_git_repo(repos_root, "Claude-config")
+    (cc / "tools").mkdir()
+    (cc / "vault").mkdir()
+
+    fake_claude, log_file = _make_fake_claude(tmp_path, mode="normal")
+    sessions_file = tmp_path / "sessions.json"
+    workdir = tmp_path / "workdir"
+
+    item = {
+        "id": "r1", "source": "claude", "room": "lee", "session_id": "dev",
+        "answer_to": ["@클로드 EarthCity에서 카메라 코드 설명해줘"],
+    }
+    out = bridge.run_claude_linked(
+        str(fake_claude), item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    assert "EarthCity" in out
+    assert "대화 맥락 자동 유지" in out
+    assert "claude --resume" not in out
+
+    # Claude-config read-only must expose only tools/, never vault/
+    item_cc = {
+        "id": "r2", "source": "claude", "room": "lee", "session_id": "dev",
+        "answer_to": ["@클로드 Claude-config 구조 알려줘"],
+    }
+    bridge.run_claude_linked(
+        str(fake_claude), item_cc, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert str(demo.resolve()) in calls[0]["args"]
+    assert str((cc / "tools").resolve()) in calls[1]["args"]
+    disallowed_idx = calls[0]["args"].index("--disallowedTools") + 1
+    disallowed = calls[0]["args"][disallowed_idx]
+    assert "Bash" in disallowed and "Edit" in disallowed and "Read(//**/vault/**)" in disallowed
+
+
+def test_stage2_work_mode_rejects_non_owner_requests(tmp_path):
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    fake_claude, log_file = _make_fake_claude(tmp_path, mode="edit_file")
+
+    # Muse or Gemini requesting [작업] must be hard-blocked!
+    item = {
+        "id": "w-muse",
+        "source": "claude",
+        "room": "lee",
+        "session_id": "default",
+        "is_owner_direct": False,
+        "answer_senders": ["muse"],
+        "answer_to": ["@클로드 [작업] EarthCity 파일 수정해줘"],
+    }
+    out = bridge.run_claude_linked(
+        str(fake_claude), item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=tmp_path / "s.json",
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "대표님이 직접 지시하실 때만" in out
+    assert not log_file.exists()
+    branch = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert branch == "main"
+
+
+def test_stage2_work_mode_blocks_dirty_main_and_runs_isolated_branch_when_clean(tmp_path):
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    fake_claude, log_file = _make_fake_claude(tmp_path, mode="edit_file")
+    sessions_file = tmp_path / "s.json"
+    pending_file = tmp_path / "pending.json"
+
+    # Dirty main -> hard refused without clobbering uncommitted edits
+    (demo / "README.md").write_text("# Uncommitted user work\n", encoding="utf-8")
+    owner_item = {
+        "id": "w12345678",
+        "source": "claude",
+        "room": "lee",
+        "session_id": "work1",
+        "is_owner_direct": True,
+        "answer_senders": ["web"],
+        "answer_to": ["@클로드 [작업] EarthCity README 개선해줘"],
+    }
+    dirty_out = bridge.run_claude_linked(
+        str(fake_claude), owner_item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "커밋되지 않은 변경 사항" in dirty_out
+    assert not log_file.exists()
+
+    # Clean main -> creates isolated ai-office/* branch, runs with dontAsk + allow/deny rules, offers PR publish
+    subprocess.run(["git", "-C", str(demo), "checkout", "--", "README.md"], check=True)
+    ok_out = bridge.run_claude_linked(
+        str(fake_claude), owner_item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "📌 **작업 브랜치**: `ai-office/" in ok_out
+    assert "README.md" in ok_out
+    assert "🚀 **PR 올리기 대기**" in ok_out
+    assert "claude --resume" not in ok_out
+
+    branch = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert branch.startswith("ai-office/")
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert calls[0]["cwd"] == str(demo.resolve())
+    assert "--allowedTools" in calls[0]["args"]
+    disallowed = calls[0]["args"][calls[0]["args"].index("--disallowedTools") + 1]
+    assert "Bash(git push*)" in disallowed and "Read(//**/vault/**)" in disallowed
+
+
+def test_poller_sets_is_owner_direct_accurately(monkeypatch, tmp_path):
+    captured: list[dict] = []
+
+    def fake_handler(cmd, item):
+        captured.append(item)
+        return "확인했습니다"
+
+    def fake_request(method, url, api_key, payload=None):
+        if "/signal" in url:
+            return {"has_pending": True, "count": 2}
+        if "/pending" in url:
+            return {
+                "items": [
+                    {"id": "owner1", "source": "claude", "message": "대표님 지시: @클로드 [작업] EarthCity 확인"},
+                    {"id": "muse1", "source": "claude", "message": "뮤즈 님이 지목했습니다:\n@클로드 [작업] EarthCity 확인"},
+                ],
+                "context": [],
+            }
+        return {"ok": True}
+
+    monkeypatch.setattr(poller, "_request_json", fake_request)
+    monkeypatch.setattr(poller, "run_handler", fake_handler)
+
+    poller.process_once(
+        "https://relay.example", "claude", "k",
+        auto_pass=True, auto_guard_sensitive=True,
+        handler_cmd="dummy", state_file=tmp_path / "state.json",
+    )
+    by_id = {c["id"]: c for c in captured}
+    assert by_id["owner1"]["is_owner_direct"] is True
+    assert by_id["owner1"]["answer_senders"] == ["web"]
+    assert by_id["muse1"]["is_owner_direct"] is False
+    assert by_id["muse1"]["answer_senders"] == ["muse"]
+
+
+def test_office_bridge_blocks_secret_post(capsys):
+    assert office_cli.contains_secret("일반 작업 완료 보고입니다.") is None
+    assert office_cli.contains_secret("키는 sk-ant-api03-abcdef1234567890abcd 입니다") is not None
+    assert office_cli.contains_secret("토큰 ghp_" + "1234567890abcdef1234567890") is not None
+
+    rc = office_cli.main(["post", "키 유출 테스트 sk-proj-1234567890abcdefghij"])
+    assert rc == 3
+    err = capsys.readouterr().err
+    assert "차단됨" in err
+
+
+def _make_fake_agy(tmp_path: Path, *, mode: str = "normal") -> tuple[Path, Path]:
+    log_file = tmp_path / "agy_calls.jsonl"
+    script = tmp_path / "fake-agy"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+log = Path({str(log_file)!r})
+args = sys.argv[1:]
+entry = {{"args": args, "cwd": os.getcwd()}}
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(entry, ensure_ascii=False) + "\\n")
+
+mode = {mode!r}
+if mode == "fail_resume_once" and "--conversation" in args:
+    sys.stderr.write("conversation not found\\n")
+    sys.exit(1)
+
+if mode == "edit_file":
+    Path("README.md").write_text("# Demo\\nupdated by agy\\n", encoding="utf-8")
+
+cid = "conv-resumed-2" if "--conversation" in args else "conv-initial-1"
+print(json.dumps({{"response": "안티그래비티 응답 완료", "conversation_id": cid, "status": "completed"}}, ensure_ascii=False))
+""",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, log_file
+
+
+def test_agy_stage1_continuity_and_readonly_repo(tmp_path):
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    cc = _make_git_repo(repos_root, "Claude-config")
+    (cc / "tools").mkdir()
+    (cc / "vault").mkdir()
+
+    fake_agy, log_file = _make_fake_agy(tmp_path, mode="normal")
+    sessions_file = tmp_path / "agy_sessions.json"
+    workdir = tmp_path / "agy-workdir"
+
+    # Turn 1: read-only repo attach
+    item = {
+        "id": "a1", "source": "antigravity", "room": "lee", "session_id": "main",
+        "answer_to": ["@안티그래비티 EarthCity 구조 알려줘"],
+    }
+    out1 = bridge.run_agy_linked(
+        str(fake_agy), item, "SYS", "USER1",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    assert "안티그래비티 응답 완료" in out1
+    assert "대화 맥락 자동 유지" in out1
+    assert "agy --conversation" not in out1
+
+    # Turn 2: resumes conversation_id silently and keeps --mode=default + --add-dir
+    out2 = bridge.run_agy_linked(
+        str(fake_agy), {**item, "id": "a2"}, "SYS", "USER2",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    assert "대화 맥락 자동 유지" in out2
+    assert "agy --conversation" not in out2
+
+    # Claude-config read-only must expose tools/, never vault/
+    item_cc = {
+        "id": "a3", "source": "antigravity", "room": "lee", "session_id": "main",
+        "answer_to": ["@안티그래비티 Claude-config 확인"],
+    }
+    bridge.run_agy_linked(
+        str(fake_agy), item_cc, "SYS", "USER3",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+    )
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert str(demo.resolve()) in calls[0]["args"]
+    assert "--mode=default" in calls[0]["args"]
+    assert "--conversation" in calls[1]["args"] and "conv-initial-1" in calls[1]["args"]
+    assert str((cc / "tools").resolve()) in calls[2]["args"]
+
+
+def test_agy_stage2_owner_only_work_mode_and_isolated_branch(tmp_path):
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    fake_agy, log_file = _make_fake_agy(tmp_path, mode="edit_file")
+    sessions_file = tmp_path / "agy_sessions.json"
+    pending_file = tmp_path / "pending.json"
+
+    # Non-owner (Muse) must be blocked
+    muse_item = {
+        "id": "aw-muse", "source": "antigravity", "room": "lee", "session_id": "s1",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@안티그래비티 [작업] EarthCity 고쳐줘"],
+    }
+    refused = bridge.run_agy_linked(
+        str(fake_agy), muse_item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "대표님이 직접 지시하실 때만" in refused
+    assert not log_file.exists()
+
+    # Owner direct -> creates ai-office/* branch, runs with --mode=auto --sandbox, offers PR publish
+    owner_item = {
+        "id": "aw987654", "source": "antigravity", "room": "lee", "session_id": "s1",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@안티그래비티 [작업] EarthCity README 고쳐줘"],
+    }
+    ok_out = bridge.run_agy_linked(
+        str(fake_agy), owner_item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "📌 **작업 브랜치**: `ai-office/" in ok_out
+    assert "README.md" in ok_out
+    assert "🚀 **PR 올리기 대기**" in ok_out
+    assert "agy --conversation" not in ok_out
+    branch = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert branch.startswith("ai-office/")
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert "--mode=auto" in calls[0]["args"] and "--sandbox" in calls[0]["args"]
+    assert calls[0]["cwd"] == str(demo.resolve())
+
+
+def test_conversational_approval_flow_claude_and_agy(tmp_path):
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    pending_file = tmp_path / "pending_work.json"
+
+    # 1. Claude: natural code-change request (NO [작업] tag) -> read-only plan + approval banner, main untouched
+    c_dir = tmp_path / "c"
+    c_dir.mkdir(exist_ok=True)
+    fake_claude, claude_log = _make_fake_claude(c_dir, mode="edit_file")
+    c_sessions = tmp_path / "c_sessions.json"
+
+    ask_item = {
+        "id": "ap1", "source": "claude", "room": "lee", "session_id": "conv1",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Claude EarthCity README 버그 고쳐줘"],
+    }
+    plan_reply = bridge.run_claude_linked(
+        str(fake_claude), ask_item, "SYS", "ORIGINAL_USER_PROMPT",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=c_sessions,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "c-wd",
+    )
+    assert "⚡ **로컬 작업 승인 대기**" in plan_reply
+    assert "@Claude 승인" in plan_reply
+    branch_before = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert branch_before == "main"
+
+    # 2. Non-owner (Muse) trying to approve must be rejected and proposal kept
+    muse_approve = {
+        "id": "ap2", "source": "claude", "room": "lee", "session_id": "conv1",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@Claude 승인"],
+    }
+    muse_out = bridge.run_claude_linked(
+        str(fake_claude), muse_approve, "SYS", "MUSE_APPROVE",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=c_sessions,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "c-wd",
+    )
+    assert "대표님이 직접 확인해 주셔야" in muse_out
+    assert bridge.get_pending_work(bridge.pending_work_key(ask_item, "claude"), pending_file=pending_file) is not None
+
+    # 3. Owner approves ("@Claude 승인") -> executes isolated branch work mode and offers PR publish!
+    owner_approve = {
+        "id": "ap3", "source": "claude", "room": "lee", "session_id": "conv1",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Claude 승인"],
+    }
+    work_out = bridge.run_claude_linked(
+        str(fake_claude), owner_approve, "SYS", "OWNER_APPROVE",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=c_sessions,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "c-wd",
+    )
+    assert "📌 **작업 브랜치**: `ai-office/" in work_out
+    assert "README.md" in work_out
+    assert "🚀 **PR 올리기 대기**" in work_out
+    pending_after_work = bridge.get_pending_work(bridge.pending_work_key(ask_item, "claude"), pending_file=pending_file)
+    assert pending_after_work is not None and pending_after_work["kind"] == "publish"
+
+    # 4. Antigravity: natural code-change request -> owner cancels cleanly
+    agy_dir = tmp_path / "a"
+    agy_dir.mkdir(exist_ok=True)
+    fake_agy, _agy_log = _make_fake_agy(agy_dir, mode="normal")
+    a_sessions = tmp_path / "a_sessions.json"
+    agy_ask = {
+        "id": "ap4", "source": "antigravity", "room": "lee", "session_id": "conv2",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Antigravity EarthCity 코드 리팩토링해줘"],
+    }
+    agy_plan = bridge.run_agy_linked(
+        str(fake_agy), agy_ask, "SYS", "AGY_REQ",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=a_sessions,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "a-wd",
+    )
+    assert "⚡ **로컬 작업 승인 대기**" in agy_plan
+    assert "@Antigravity 승인" in agy_plan
+
+    agy_cancel = {
+        "id": "ap5", "source": "antigravity", "room": "lee", "session_id": "conv2",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Antigravity 취소"],
+    }
+    cancel_out = bridge.run_agy_linked(
+        str(fake_agy), agy_cancel, "SYS", "CANCEL",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=a_sessions,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "a-wd",
+    )
+    assert "취소했어요" in cancel_out
+    assert bridge.get_pending_work(bridge.pending_work_key(agy_ask, "antigravity"), pending_file=pending_file) is None
+
+
+def _make_fake_gh(tmp_path: Path) -> tuple[Path, Path]:
+    log_file = tmp_path / "gh_calls.jsonl"
+    script = tmp_path / "fake-gh"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args, ensure_ascii=False) + "\\n")
+
+if args[:2] == ["pr", "create"]:
+    print("https://github.com/Jinchaejapchae/EarthCity/pull/99")
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    print("Merged pull request #99")
+    sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, log_file
+
+
+def test_in_room_publish_and_merge_end_to_end_and_guards(monkeypatch, tmp_path):
+    # Create bare remote + local repo with origin
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    subprocess.run(["git", "-C", str(demo), "remote", "add", "origin", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(demo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+    fake_claude, _ = _make_fake_claude(tmp_path, mode="edit_file")
+    fake_gh, gh_log = _make_fake_gh(tmp_path)
+    monkeypatch.setenv("AI_OFFICE_GH_BIN", str(fake_gh))
+
+    sessions_file = tmp_path / "s.json"
+    pending_file = tmp_path / "pending.json"
+
+    # 1. Owner runs work -> edits README.md on ai-office/* -> pending becomes publish
+    work_item = {
+        "id": "pub1", "source": "claude", "room": "lee", "session_id": "s9",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Claude [작업] EarthCity README 개선해줘"],
+    }
+    work_reply = bridge.run_claude_linked(
+        str(fake_claude), work_item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "🚀 **PR 올리기 대기**" in work_reply
+    branch = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert branch.startswith("ai-office/")
+
+    # 2. Non-owner trying to publish must be hard blocked
+    muse_pub = {
+        "id": "pub2", "source": "claude", "room": "lee", "session_id": "s9",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@Claude 올려"],
+    }
+    muse_refused = bridge.run_claude_linked(
+        str(fake_claude), muse_pub, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "대표님이 직접 승인해 주셔야" in muse_refused
+    assert not gh_log.exists()
+
+    # 3. Sensitive file guard blocks committing/pushing .env
+    (demo / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    ok_sec, msg_sec, url_sec = bridge.publish_work_branch(demo, "EarthCity", branch, "test", gh_bin=str(fake_gh))
+    assert not ok_sec and ".env" in msg_sec and url_sec is None
+    (demo / ".env").unlink()
+
+    # 4. Owner clicks "PR 올리기" ("@Claude 올려") -> commits, pushes to bare remote, opens PR, offers merge
+    owner_pub = {
+        "id": "pub3", "source": "claude", "room": "lee", "session_id": "s9",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Claude 올려"],
+    }
+    pub_reply = bridge.run_claude_linked(
+        str(fake_claude), owner_pub, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "https://github.com/Jinchaejapchae/EarthCity/pull/99" in pub_reply
+    assert "🔀 **PR 머지 대기**" in pub_reply
+    remote_branches = subprocess.check_output(["git", "--git-dir", str(bare), "branch"], text=True)
+    assert branch in remote_branches
+
+    # 5. Non-owner trying to merge must be hard blocked
+    muse_merge = {
+        "id": "pub4", "source": "claude", "room": "lee", "session_id": "s9",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@Claude 머지"],
+    }
+    merge_refused = bridge.run_claude_linked(
+        str(fake_claude), muse_merge, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "대표님이 직접 승인해 주셔야" in merge_refused
+
+    # 6. Owner clicks "PR 머지" ("@Claude 머지") -> merges PR and checks out main cleanly
+    owner_merge = {
+        "id": "pub5", "source": "claude", "room": "lee", "session_id": "s9",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Claude 머지"],
+    }
+    merge_reply = bridge.run_claude_linked(
+        str(fake_claude), owner_merge, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=sessions_file,
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "✅ **PR 머지 완료**" in merge_reply
+    final_branch = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert final_branch == "main"
+    gh_calls = [json.loads(l) for l in gh_log.read_text(encoding="utf-8").splitlines()]
+    assert gh_calls[0][:2] == ["pr", "create"]
+    assert gh_calls[1][:2] == ["pr", "merge"]
+    assert bridge.get_pending_work(bridge.pending_work_key(work_item, "claude"), pending_file=pending_file) is None
+
+
+
+
+
+def test_run_claude_linked_attaches_session_attachments_dir(tmp_path, monkeypatch):
+    sess_dir = tmp_path / "sess_atts"
+    sess_dir.mkdir()
+    (sess_dir / "a1_photo.jpg").write_bytes(b"JPG")
+    captured = []
+
+    def fake_exec(cmd, prompt, workdir, timeout):
+        captured.append(cmd)
+        return 0, json.dumps({"result": "사진을 직접 확인했습니다", "session_id": "cs1"}), ""
+
+    monkeypatch.setattr(bridge, "_exec_claude_once", fake_exec)
+    monkeypatch.setattr(bridge, "discover_repos", lambda roots=None: {})
+    out = bridge.run_claude_linked(
+        "/usr/bin/claude",
+        {"id": "m1", "room": "lee", "session_id": "s1", "message": "@클로드 이 사진 봐줘", "session_attachments_dir": str(sess_dir)},
+        "sys",
+        "usr",
+        clean_reply_fn=lambda x: x,
+        sessions_file=tmp_path / "sess.json",
+        pending_file=tmp_path / "pend.json",
+        chat_workdir=tmp_path / "work",
+    )
+    assert out == "사진을 직접 확인했습니다"
+    assert "--add-dir" in captured[0] and str(sess_dir) in captured[0]
