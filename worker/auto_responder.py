@@ -47,7 +47,7 @@ import claude_perms  # noqa: E402
 import cli_run  # noqa: E402
 import doc_extract  # noqa: E402
 
-DEFAULT_ORDER = ("agy", "claude", "gemini", "mlx", "ollama")
+DEFAULT_ORDER = ("agy", "gemini_api", "gemini", "claude", "mlx", "ollama")
 EXTRA_BIN_DIRS = (
     "/opt/homebrew/bin",
     "/usr/local/bin",
@@ -434,19 +434,19 @@ def _call_agy(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra
         if fast and not dir_args:
             fast_model_args = ["--model", AGY_FAST_MODEL] if AGY_FAST_MODEL else []
             out = _run_cli(
-                [bin_path, "--output-format", "text", *fast_model_args, *perms, "--effort", "low", "-p", prompt],
+                [bin_path, "--mode=plan", "--output-format", "text", *fast_model_args, *perms, "--effort", "low", "-p", prompt],
                 timeout,
             )
             if out:
                 return out
         if AGY_MODEL:
             out = _run_cli(
-                [bin_path, "--output-format", "text", "--model", AGY_MODEL, *perms, *dir_args, "-p", prompt],
+                [bin_path, "--mode=plan", "--output-format", "text", "--model", AGY_MODEL, *perms, *dir_args, "-p", prompt],
                 timeout,
             )
             if out:
                 return out
-        return _run_cli([bin_path, "--output-format", "text", *perms, *dir_args, "-p", prompt], timeout)
+        return _run_cli([bin_path, "--mode=plan", "--output-format", "text", *perms, *dir_args, "-p", prompt], timeout)
 
 
 def _call_claude(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra_dirs: list[Path] | None = None) -> str | None:

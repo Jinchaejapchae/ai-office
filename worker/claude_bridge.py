@@ -1268,7 +1268,7 @@ def _build_agy_cmd(
     if mode == "work":
         cmd.extend(["--mode=auto", "--sandbox"])
     else:
-        cmd.extend(["--mode=default", *agy_chat_args([add_dir] if add_dir else [], extra_dirs)])
+        cmd.extend(["--mode=plan", *agy_chat_args([add_dir] if add_dir else [], extra_dirs)])
         prompt = safe_prompt(prompt)
     cmd.extend(["-p", prompt])
     return cmd

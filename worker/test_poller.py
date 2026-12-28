@@ -1083,10 +1083,12 @@ def test_gemini_helium_primary_with_429_fallback_and_agy_neon_routing(monkeypatc
     monkeypatch.setattr(responder, "_find_binary", lambda name: "/usr/bin/agy" if name == "agy" else None)
     monkeypatch.setattr(responder, "_run_cli", lambda cmd, timeout: captured.append(cmd) or "네온 답장")
     assert responder._call_agy("complex prompt", fast=False) == "네온 답장"
+    assert "--mode=plan" in captured[0]
     assert "--model" in captured[0] and "gemini-4-neon" in captured[0]
 
     captured.clear()
     assert responder._call_agy("hi", fast=True) == "네온 답장"
+    assert "--mode=plan" in captured[0]
     assert "--model" in captured[0] and "gemini-helium" in captured[0]
 
     # If --model fails (returns None), retries cleanly without --model
@@ -1099,4 +1101,11 @@ def test_gemini_helium_primary_with_429_fallback_and_agy_neon_routing(monkeypatc
     monkeypatch.setattr(responder, "_run_cli", fail_first)
     assert responder._call_agy("retry test", fast=False) == "기본 폴백 성공"
     assert len(attempts) == 2 and "--model" in attempts[0] and "--model" not in attempts[1]
+
+    # Antigravity default fallback prefers Gemini (gemini_api/gemini) over Claude
+    monkeypatch.delenv("AI_OFFICE_BACKEND_ORDER", raising=False)
+    ag_order = responder.order_for("antigravity")
+    assert ag_order[0] == "agy"
+    assert ag_order.index("gemini_api") < ag_order.index("claude")
+    assert ag_order.index("gemini") < ag_order.index("claude")
 
