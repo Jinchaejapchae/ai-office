@@ -1052,3 +1052,51 @@ def test_auto_responder_passes_session_attachments_to_claude_and_gemini_vision(t
     assert reply == "사진에 고양이가 있어요"
     parts = seen_payloads[0]["contents"][0]["parts"]
     assert any("inline_data" in p and p["inline_data"]["mime_type"] == "image/jpeg" for p in parts)
+
+
+def test_gemini_helium_primary_with_429_fallback_and_agy_neon_routing(monkeypatch):
+    import urllib.error
+
+    assert responder.GEMINI_MODEL == "gemini-helium"
+    assert responder.GEMINI_FALLBACK_MODEL == "gemini-3.5-flash-lite"
+    assert responder.AGY_MODEL == "gemini-4-neon"
+    assert responder.AGY_FAST_MODEL == "gemini-helium"
+
+    # 1. Gemini API tries gemini-helium first; on HTTP 429 free-tier limit, seamlessly falls back to 3.5-flash-lite
+    seen_urls = []
+    monkeypatch.setattr(responder, "_gemini_key", lambda: "FAKE_FREE_KEY")
+
+    def fake_http(url, payload=None, timeout=60, headers=None):
+        seen_urls.append(url)
+        if "models/gemini-helium:" in url:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+        return {"candidates": [{"content": {"parts": [{"text": "폴백 응답 OK"}]}}]}
+
+    monkeypatch.setattr(responder, "_http_json", fake_http)
+    assert responder._call_gemini_api("sys", "hello") == "폴백 응답 OK"
+    assert len(seen_urls) == 2
+    assert "models/gemini-helium:generateContent" in seen_urls[0]
+    assert "models/gemini-3.5-flash-lite:generateContent" in seen_urls[1]
+
+    # 2. agy CLI routes standard requests to gemini-4-neon and fast chat to gemini-helium, with safe fallback
+    captured = []
+    monkeypatch.setattr(responder, "_find_binary", lambda name: "/usr/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(responder, "_run_cli", lambda cmd, timeout: captured.append(cmd) or "네온 답장")
+    assert responder._call_agy("complex prompt", fast=False) == "네온 답장"
+    assert "--model" in captured[0] and "gemini-4-neon" in captured[0]
+
+    captured.clear()
+    assert responder._call_agy("hi", fast=True) == "네온 답장"
+    assert "--model" in captured[0] and "gemini-helium" in captured[0]
+
+    # If --model fails (returns None), retries cleanly without --model
+    attempts = []
+
+    def fail_first(cmd, timeout):
+        attempts.append(cmd)
+        return None if "--model" in cmd else "기본 폴백 성공"
+
+    monkeypatch.setattr(responder, "_run_cli", fail_first)
+    assert responder._call_agy("retry test", fast=False) == "기본 폴백 성공"
+    assert len(attempts) == 2 and "--model" in attempts[0] and "--model" not in attempts[1]
+

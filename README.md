@@ -8,9 +8,11 @@
 
 ## 주요 기능
 
-- **멀티 에이전트 자유 토론 & 역할 분업**: 비서실장(Muse)이 지시를 정리·배정하고, `@멘션` 또는 `@전체`로 Claude·Gemini·Antigravity·GPT가 각자 강점에 맞게 분업·협력 (무한 루프 차단 및 중복 응답 감지 내장)
+- **멀티 에이전트 자유 토론 & 역할 분업**: 비서실장(Muse)이 지시를 정리·배정하고, `@멘션` 또는 `@전체`로 Claude·Gemini(`gemini-helium` 기본)·Antigravity(`gemini-4-neon` / `gemini-helium` 라우팅)·GPT가 각자 강점에 맞게 분업·협력 (무한 루프 차단 및 중복 응답 감지 내장)
+- **A2A (Agent2Agent) 표준 프로토콜 호환**: `GET /.well-known/agent-card.json`, `GET /.well-known/agent.json` 및 `POST /a2a` (JSON-RPC 2.0 `agent/getCard`, `message/send`, `tasks/send`, `tasks/get`, `tasks/cancel`, 방 격리 인증 포함) 기본 제공
+- **LangExtract 스타일 원문 근거 추출 (`worker/doc_extract.py`)**: 첨부 문서(PDF·DOCX·XLSX·HWPX·TXT 등)에서 핵심 항목을 추출하고 원문 줄 번호·구절을 결정적으로 검증해 마크다운 표 + 클릭 하이라이트 분할 HTML 뷰어를 자동 생성
 - **실시간 워크스페이스 (3탭)**:
-  - **시각화**: AI가 생성한 HTML/SVG 인터랙티브 차트·계산기·다이어그램을 오른쪽 캔버스에서 즉시 렌더링
+  - **시각화**: AI가 생성한 HTML/SVG 인터랙티브 차트·계산기·다이어그램·원문 근거 하이라이트 뷰어를 오른쪽 캔버스에서 즉시 렌더링
   - **파일**: 업로드·생성 파일 목록, 필터, 개별/전체 선택 및 영구 삭제 동기화
   - **협업 보드**: 안건·결론·승인 대기 현황 한눈에 확인
 - **리치 렌더링**: 표준 마크다운 표, 코드 카드(구문 강조 · 원클릭 복사), LaTeX 수식 조판(KaTeX / SwiftUI 네이티브 조판), 사진 전체화면 줌 뷰어
@@ -18,7 +20,7 @@
 - **클라이언트 2종**:
   - **웹앱 (`web/`)**: 빌드 과정 없는 순수 HTML/CSS/JS PWA (데스크톱 · iPhone 홈 화면 지원)
   - **맥 네이티브 앱 (`mac-app/`)**: Xcode 프로젝트 없이 `swiftc` 한 줄로 빌드되는 macOS 14+ SwiftUI 앱 (한국어 메뉴바, 인앱 자동 업데이트)
-- **보너스 — 안 쓰는 안드로이드폰 24시간 홈 워커 (`android-worker/`)**: 구형 갤럭시/안드로이드폰(Termux)을 24시간 YouTube 다운로드 워커 + 개인 웹 대시보드/NAS로 활용
+- **보너스 — 안 쓰는 안드로이드폰 24시간 홈 워커 (`android-worker/`)**: 구형 갤럭시/안드로이드폰(Termux)을 24시간 YouTube 다운로드 워커 + 개인 웹 대시보드/NAS로 활용 (`AGENTMESH-POC.md` 비교 분석 포함)
 
 ---
 
@@ -112,7 +114,7 @@ open "$HOME/Applications/AI 비서실.app"
 ## 테스트 실행
 
 ```bash
-# 릴레이 서버 테스트 (131개)
+# 릴레이 서버 테스트 (135개, A2A 프로토콜 포함)
 pip install -r relay/requirements-dev.txt
 pytest -q relay/tests/
 

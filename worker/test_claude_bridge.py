@@ -380,8 +380,39 @@ def test_agy_stage1_continuity_and_readonly_repo(tmp_path):
     calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
     assert str(demo.resolve()) in calls[0]["args"]
     assert "--mode=default" in calls[0]["args"]
+    assert "--model" in calls[0]["args"] and bridge.AGY_MODEL in calls[0]["args"]
     assert "--conversation" in calls[1]["args"] and "conv-initial-1" in calls[1]["args"]
     assert str((cc / "tools").resolve()) in calls[2]["args"]
+
+
+def test_agy_linked_resets_stale_model_session_and_uses_fast_model(tmp_path):
+    fake_agy, log_file = _make_fake_agy(tmp_path, mode="normal")
+    sessions_file = tmp_path / "agy_sessions.json"
+    workdir = tmp_path / "agy-workdir"
+    item = {"id": "m1", "source": "antigravity", "room": "lee", "session_id": "main", "answer_to": ["안녕 모델 확인"]}
+
+    # Simulate legacy session saved without a model (e.g. old Claude Opus session)
+    skey = bridge.session_key(item, scope="general")
+    bridge.save_session_record(
+        skey,
+        {"conversation_id": "old-opus-conv", "room": "lee", "office_session_id": "main"},
+        sessions_file=sessions_file,
+    )
+
+    out = bridge.run_agy_linked(
+        str(fake_agy), item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[],
+        sessions_file=sessions_file,
+        chat_workdir=workdir,
+        fast=True,
+    )
+    assert out is not None and "안티그래비티 응답 완료" in out
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert "--conversation" not in calls[0]["args"]
+    assert "--model" in calls[0]["args"] and bridge.AGY_FAST_MODEL in calls[0]["args"]
+    saved = bridge.load_sessions(sessions_file)[skey]
+    assert saved["model"] == bridge.AGY_FAST_MODEL
 
 
 def test_agy_stage2_owner_only_work_mode_and_isolated_branch(tmp_path):
