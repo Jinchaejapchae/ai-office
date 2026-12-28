@@ -45,6 +45,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 import attachment_text  # noqa: E402
 import claude_perms  # noqa: E402
 import cli_run  # noqa: E402
+import doc_extract  # noqa: E402
 
 DEFAULT_ORDER = ("agy", "claude", "gemini", "mlx", "ollama")
 EXTRA_BIN_DIRS = (
@@ -79,7 +80,10 @@ PERSONAS = {
     "bird": "버드(추가 비서). 맡은 일은 트렌드·뉴스 요약과 대안 탐색",
 }
 EXTRA_AGENT_IDS = ("gpt", "pickle", "rok", "click", "butjjang", "bird")
-GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-helium")
+GEMINI_FALLBACK_MODEL = os.environ.get("AI_OFFICE_GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon")
+AGY_FAST_MODEL = os.environ.get("AI_OFFICE_AGY_FAST_MODEL", "gemini-helium")
 OPENAI_MODEL = os.environ.get("AI_OFFICE_OPENAI_MODEL", "gpt-5.4-mini")
 GEMINI_KEYCHAIN_SERVICE = "jarvis-gemini"  # The key 자비스 허브 already uses. Stays in the Mac keychain.
 
@@ -428,7 +432,18 @@ def _call_agy(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra
         perms = claude_perms.agy_chat_args(uploads=dirs)
         prompt = claude_perms.safe_prompt(prompt)
         if fast and not dir_args:
-            out = _run_cli([bin_path, "--output-format", "text", *perms, "--effort", "low", "-p", prompt], timeout)
+            fast_model_args = ["--model", AGY_FAST_MODEL] if AGY_FAST_MODEL else []
+            out = _run_cli(
+                [bin_path, "--output-format", "text", *fast_model_args, *perms, "--effort", "low", "-p", prompt],
+                timeout,
+            )
+            if out:
+                return out
+        if AGY_MODEL:
+            out = _run_cli(
+                [bin_path, "--output-format", "text", "--model", AGY_MODEL, *perms, *dir_args, "-p", prompt],
+                timeout,
+            )
             if out:
                 return out
         return _run_cli([bin_path, "--output-format", "text", *perms, *dir_args, "-p", prompt], timeout)
@@ -538,30 +553,47 @@ def _call_gemini_api(
             user_parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(raw).decode("ascii")}})
         except OSError:
             continue
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     base_payload: dict[str, Any] = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": user_parts}],
     }
     use_search = os.environ.get("AI_OFFICE_GEMINI_WEB_SEARCH", "1").strip().lower() not in ("0", "false", "no")
-    if use_search:
+    models = [GEMINI_MODEL]
+    if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL != GEMINI_MODEL:
+        models.append(GEMINI_FALLBACK_MODEL)
+
+    last_err: Exception | None = None
+    for idx, model_name in enumerate(models):
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         try:
-            data = _http_json(
-                endpoint,
-                payload={**base_payload, "tools": [{"google_search": {}}]},
-                timeout=timeout,
-                headers={"x-goog-api-key": key},
-            )
-        except urllib.error.HTTPError as exc:
-            if exc.code in (400, 404, 422):
-                data = _http_json(endpoint, payload=base_payload, timeout=timeout, headers={"x-goog-api-key": key})
+            if use_search:
+                try:
+                    data = _http_json(
+                        endpoint,
+                        payload={**base_payload, "tools": [{"google_search": {}}]},
+                        timeout=timeout,
+                        headers={"x-goog-api-key": key},
+                    )
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (400, 422):
+                        data = _http_json(endpoint, payload=base_payload, timeout=timeout, headers={"x-goog-api-key": key})
+                    else:
+                        raise
             else:
-                raise
-    else:
-        data = _http_json(endpoint, payload=base_payload, timeout=timeout, headers={"x-goog-api-key": key})
-    candidates = data.get("candidates") or [{}]
-    parts = (candidates[0].get("content") or {}).get("parts") or []
-    return _clean_reply("".join(str(p.get("text") or "") for p in parts if not p.get("thought"))) or None
+                data = _http_json(endpoint, payload=base_payload, timeout=timeout, headers={"x-goog-api-key": key})
+            candidates = data.get("candidates") or [{}]
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            reply = _clean_reply("".join(str(p.get("text") or "") for p in parts if not p.get("thought")))
+            if reply:
+                return reply
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if idx + 1 < len(models) and exc.code in (404, 429, 500, 503):
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+    return None
 
 
 def _call_mlx(system: str, user_prompt: str, timeout: int = 60) -> str | None:
@@ -1042,6 +1074,11 @@ def generate_reply_with_files(
             if handled is not None:
                 text, files = handled
                 return ("local_task", _clean_reply(text), files)
+
+    if order is None and source in ("gemini", "antigravity", "claude"):
+        extracted = doc_extract.maybe_handle_doc_extract(item, api_key_provider=_gemini_key)
+        if extracted:
+            return ("doc_extract", _clean_reply(extracted), [])
 
     must_answer = bool(item.get("must_answer"))
     system = system_prompt(source, must_answer, room=str(item.get("room") or "lee"), active_skills=item.get("active_skills"))

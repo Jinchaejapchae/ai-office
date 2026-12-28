@@ -58,6 +58,8 @@ SESSION_MIN_TURNS = 6  # 시작부터 무거운 대화가 매번 새로 시작�
 SESSION_MAX_TURNS = 40  # 토큰 수를 알 수 없을 때
 SUMMARY_TIMEOUT_SEC = 45
 PENDING_WORK_TTL_SEC = 1800  # 30 minutes
+AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon").strip()
+AGY_FAST_MODEL = os.environ.get("AI_OFFICE_AGY_FAST_MODEL", "gemini-helium").strip()
 
 _SESSIONS_LOCK = threading.Lock()
 _PENDING_LOCK = threading.Lock()
@@ -1247,8 +1249,11 @@ def _build_agy_cmd(
     add_dir: Path | None = None,
     extra_dirs: list[Path] | None = None,
     effort: str | None = None,
+    model: str | None = None,
 ) -> list[str]:
     cmd = [bin_path, "--output-format", "json"]
+    if model:
+        cmd.extend(["--model", model])
     if effort:
         cmd.extend(["--effort", effort])
     if conversation_id:
@@ -1296,7 +1301,10 @@ def _run_agy_work(
 
     skey = session_key(item, scope=f"work:{repo_name}")
     existing = load_sessions(sessions_file).get(skey) or {}
+    chosen_model = AGY_MODEL or None
     prev_cid = str(existing.get("conversation_id") or "").strip() or None
+    if chosen_model and str(existing.get("model") or "").strip() != chosen_model:
+        prev_cid = None
 
     work_prompt = (
         f"{system}"
@@ -1305,10 +1313,21 @@ def _run_agy_work(
     )
 
     att_dirs = _session_attachment_dirs(item)
-    cmd = _build_agy_cmd(bin_path, work_prompt, mode="work", conversation_id=prev_cid, extra_dirs=att_dirs)
+    used_model = chosen_model
+    cmd = _build_agy_cmd(
+        bin_path, work_prompt, mode="work", conversation_id=prev_cid, extra_dirs=att_dirs, model=used_model
+    )
     rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
     if rc != 0 and prev_cid:
-        cmd = _build_agy_cmd(bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs)
+        cmd = _build_agy_cmd(
+            bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=used_model
+        )
+        rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+    if rc != 0 and used_model:
+        used_model = None
+        cmd = _build_agy_cmd(
+            bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=None
+        )
         rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
     if rc != 0 or not stdout.strip():
         return None
@@ -1329,6 +1348,7 @@ def _run_agy_work(
                 "repo_path": str(repo_path),
                 "branch": branch,
                 "mode": "work",
+                "model": used_model or "",
             },
             sessions_file=sessions_file,
         )
@@ -1437,27 +1457,46 @@ def run_agy_linked(
 
     skey = session_key(item, scope=scope)
     existing = load_sessions(sessions_file).get(skey) or {}
+    att_dirs = _session_attachment_dirs(item)
+    use_fast = bool(fast and add_dir is None and not att_dirs)
+    chosen_model = (AGY_FAST_MODEL if use_fast and AGY_FAST_MODEL else AGY_MODEL) or None
     prev_cid = str(existing.get("conversation_id") or "").strip() or None
+    if chosen_model and str(existing.get("model") or "").strip() != chosen_model:
+        # Avoid resuming an old conversation pinned to a previous default model (e.g. Claude Opus).
+        prev_cid = None
 
     if prev_cid and _is_long_session(existing):
         old_cid, prev_cid = prev_cid, None
 
         def _summary() -> str:
-            scmd = _build_agy_cmd(bin_path, SUMMARY_PROMPT, mode="read", conversation_id=old_cid, effort="low")
+            scmd = _build_agy_cmd(
+                bin_path, SUMMARY_PROMPT, mode="read", conversation_id=old_cid, effort="low", model=chosen_model
+            )
             src, sout, _serr = _exec_agy_once(scmd, chat_workdir, SUMMARY_TIMEOUT_SEC)
             return _parse_agy_json_output(sout)[0] if src == 0 else ""
 
         prompt_body = _with_summary(prompt_body, _summary)
 
     resumed = bool(prev_cid)
-    att_dirs = _session_attachment_dirs(item)
-    effort = "low" if (fast and add_dir is None and not att_dirs) else None
+    effort = "low" if use_fast else None
+    used_model = chosen_model
     with isolated_attachments(att_dirs, prompt_body) as (dirs, prompt):
-        cmd = _build_agy_cmd(bin_path, prompt, mode="read", conversation_id=prev_cid, add_dir=add_dir, extra_dirs=dirs, effort=effort)
+        cmd = _build_agy_cmd(
+            bin_path, prompt, mode="read", conversation_id=prev_cid, add_dir=add_dir, extra_dirs=dirs, effort=effort, model=used_model
+        )
         rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
         if rc != 0 and (prev_cid or effort):
             resumed = False
-            cmd = _build_agy_cmd(bin_path, prompt, mode="read", conversation_id=None, add_dir=add_dir, extra_dirs=dirs, effort=None)
+            cmd = _build_agy_cmd(
+                bin_path, prompt, mode="read", conversation_id=None, add_dir=add_dir, extra_dirs=dirs, effort=None, model=used_model
+            )
+            rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
+        if rc != 0 and used_model:
+            resumed = False
+            used_model = None
+            cmd = _build_agy_cmd(
+                bin_path, prompt, mode="read", conversation_id=None, add_dir=add_dir, extra_dirs=dirs, effort=None, model=None
+            )
             rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
     if rc != 0 or not stdout.strip():
         return None
@@ -1478,6 +1517,7 @@ def run_agy_linked(
                 "repo_path": repo_path_str,
                 "branch": "",
                 "mode": "read" if repo_name else "chat",
+                "model": used_model or "",
                 **_session_length(existing if resumed else {}, stdout),
             },
             sessions_file=sessions_file,
