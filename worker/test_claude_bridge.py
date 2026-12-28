@@ -379,7 +379,7 @@ def test_agy_stage1_continuity_and_readonly_repo(tmp_path):
     )
     calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
     assert str(demo.resolve()) in calls[0]["args"]
-    assert "--mode=default" in calls[0]["args"]
+    assert "--mode=plan" in calls[0]["args"]
     assert "--model" in calls[0]["args"] and bridge.AGY_MODEL in calls[0]["args"]
     assert "--conversation" in calls[1]["args"] and "conv-initial-1" in calls[1]["args"]
     assert str((cc / "tools").resolve()) in calls[2]["args"]
