@@ -148,11 +148,11 @@ extension OfficeStore {
 
         postUpdateHealthTask?.cancel()
         postUpdateHealthTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 18_000_000_000)
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard let self, !Task.isCancelled else { return }
             if !self.hasMarkedCurrentVersionHealthy && !self.hasEmptyAPIKey && !self.showRollbackPrompt {
                 self.presentAutoRollbackPrompt(
-                    reason: "업데이트 후 18초 동안 서버 연결 및 대화 불러오기가 완료되지 않았습니다."
+                    reason: "업데이트 후 30초 동안 서버 연결 및 대화 불러오기가 완료되지 않았습니다."
                 )
             }
         }
@@ -163,6 +163,10 @@ extension OfficeStore {
         postUpdateFailureCount = 0
         postUpdateHealthTask?.cancel()
         postUpdateHealthTask = nil
+        if showRollbackPrompt && rollbackPromptIsAutoDetected {
+            showRollbackPrompt = false
+            rollbackPromptIsAutoDetected = false
+        }
 
         let fm = FileManager.default
         if fm.fileExists(atPath: Self.pendingUpdateCheckURL.path) {
@@ -187,7 +191,7 @@ extension OfficeStore {
             return
         }
         postUpdateFailureCount += 1
-        if postUpdateFailureCount >= 3 {
+        if postUpdateFailureCount >= 5 {
             presentAutoRollbackPrompt(reason: reason)
         }
     }

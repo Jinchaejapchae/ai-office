@@ -150,7 +150,7 @@ if command -v codesign >/dev/null 2>&1; then
   fi
 fi
 
-# 백업이 있으면 새 빌드 실행 후 18초 헬스체크(이상 시 롤백 팝업)를 활성화한다
+# 백업이 있으면 새 빌드 실행 후 30초 헬스체크(이상 시 롤백 팝업)를 활성화한다
 if [ -f "$ROLLBACK_APP/Contents/Info.plist" ]; then
   rm -f "$BOOT_OK_FILE"
   PREV_FOR_CHK="${BACKED_UP_PREV_VER:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ROLLBACK_APP/Contents/Info.plist" 2>/dev/null || echo '이전')}"
