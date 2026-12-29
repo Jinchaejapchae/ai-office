@@ -656,6 +656,7 @@ enum OfficeMotion {
     static let snappy = Animation.spring(response: 0.22, dampingFraction: 0.88, blendDuration: 0.04)
     static let fast = Animation.spring(response: 0.16, dampingFraction: 0.86, blendDuration: 0.03)
     static let gentle = Animation.spring(response: 0.26, dampingFraction: 0.90)
+    static let sidebar = Animation.spring(response: 0.30, dampingFraction: 0.88, blendDuration: 0.05)
 }
 
 struct SnappyPressButtonStyle: ButtonStyle {
@@ -5133,32 +5134,92 @@ struct SessionSidebarView: View {
     }
 }
 
+private struct PaneResizeHandle: View {
+    @Binding var width: CGFloat
+    let range: ClosedRange<CGFloat>
+    let direction: CGFloat // +1 for left sidebar, -1 for right sidebar
+    @State private var dragStartWidth: CGFloat? = nil
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            Rectangle()
+                .fill(isHovering ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.10))
+                .frame(width: isHovering ? 2 : 1)
+                .animation(OfficeMotion.fast, value: isHovering)
+        }
+        .frame(width: 6)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering {
+                NSCursor.resizeLeftRight.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStartWidth == nil {
+                        dragStartWidth = width
+                    }
+                    let base = dragStartWidth ?? width
+                    let proposed = base + value.translation.width * direction
+                    width = min(range.upperBound, max(range.lowerBound, proposed))
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                }
+        )
+    }
+}
+
 // MARK: - Main Room View
 
 struct ContentView: View {
     @EnvironmentObject var store: OfficeStore
     @Environment(\.colorScheme) private var colorScheme
+    @State private var sessionsWidth: CGFloat = 225
+    @State private var workspaceWidth: CGFloat = 440
 
     var body: some View {
-        HSplitView {
+        HStack(spacing: 0) {
             if store.showSessions {
-                SessionSidebarView()
-                    .environmentObject(store)
-                    .frame(minWidth: 195, idealWidth: 225, maxWidth: 290, maxHeight: .infinity)
+                HStack(spacing: 0) {
+                    SessionSidebarView()
+                        .environmentObject(store)
+                        .frame(width: sessionsWidth, maxHeight: .infinity)
+                    PaneResizeHandle(width: $sessionsWidth, range: 190...320, direction: 1)
+                }
+                .transition(.move(edge: .leading).combined(with: .opacity))
+                .zIndex(1)
             }
             chatPane
-                .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(1)
             if store.showWorkspace {
-                WorkspacePanelView()
-                    .environmentObject(store)
-                    .frame(minWidth: 360, idealWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
+                HStack(spacing: 0) {
+                    PaneResizeHandle(width: $workspaceWidth, range: 320...720, direction: -1)
+                    WorkspacePanelView()
+                        .environmentObject(store)
+                        .frame(width: workspaceWidth, maxHeight: .infinity)
+                }
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+                .zIndex(1)
             }
         }
+        .clipped()
+        .animation(OfficeMotion.sidebar, value: store.showSessions)
+        .animation(OfficeMotion.sidebar, value: store.showWorkspace)
         .navigationTitle("AI 비서실")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    store.showSessions.toggle()
+                    withAnimation(OfficeMotion.sidebar) {
+                        store.showSessions.toggle()
+                    }
                 } label: {
                     Label("세션", systemImage: "sidebar.left")
                 }
@@ -5200,7 +5261,9 @@ struct ContentView: View {
                 .help("회의 설정")
 
                 Button {
-                    store.showWorkspace.toggle()
+                    withAnimation(OfficeMotion.sidebar) {
+                        store.showWorkspace.toggle()
+                    }
                 } label: {
                     Label("워크스페이스", systemImage: "sidebar.right")
                 }
@@ -5472,7 +5535,9 @@ struct WorkspacePanelView: View {
                 .labelsHidden()
 
                 Button {
-                    store.showWorkspace = false
+                    withAnimation(OfficeMotion.sidebar) {
+                        store.showWorkspace = false
+                    }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
