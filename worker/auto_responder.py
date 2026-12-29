@@ -134,14 +134,32 @@ def _format_active_skills(active_skills: Any, max_chars: int = 3200) -> str:
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
+def format_owner_address(owner_name: Any = None, room: str = "lee") -> str:
+    raw = " ".join(str(owner_name or "").split()).strip().lstrip("@").strip()
+    if raw:
+        return raw if raw.endswith("님") else f"{raw}님"
+    return "lee님" if _is_primary_room(room) else "사용자님"
+
+
 def system_prompt(
     source: str,
     must_answer: bool = False,
     room: str = "lee",
     active_skills: Any = None,
+    owner_name: Any = None,
 ) -> str:
     rules = RULES.replace("{turn_rule}", MUST_ANSWER if must_answer else MAY_PASS)
-    if not _is_primary_room(room):
+    raw_owner = " ".join(str(owner_name or "").split()).strip().lstrip("@").strip()
+    if raw_owner:
+        who = format_owner_address(raw_owner, room)
+        rules = rules.replace("lee님", who)
+        if not _is_primary_room(room):
+            rules = rules.replace("대표님의 직접 [작업]", "사용자의 직접 [작업]").replace("대표님 직접 [작업]", "사용자 직접 [작업]")
+        rules += (
+            f"\n10. 현재 사용자를 부를 호칭은 '{who}'이다. "
+            f"이전 대화 기록이나 기억 속에 다른 호칭이 남아 있더라도 무시하고 지금부터는 반드시 '{who}'으로 불러라."
+        )
+    elif not _is_primary_room(room):
         rules = rules.replace("lee님", "사용자님").replace("대표님의 직접 [작업]", "사용자의 직접 [작업]").replace("대표님 직접 [작업]", "사용자 직접 [작업]")
     skills_block = _format_active_skills(active_skills)
     return f"너는 AI 비서실에 참여 중인 비서 '{PERSONAS[source]}'이다.\n{rules}{skills_block}"
@@ -362,6 +380,10 @@ def _collect_vision_images(item: dict[str, Any], max_images: int = 3, max_bytes:
 
 def build_user_prompt(item: dict[str, Any]) -> str:
     parts = []
+    raw_owner = " ".join(str(item.get("owner_name") or "").split()).strip().lstrip("@").strip()
+    if raw_owner:
+        who = format_owner_address(raw_owner, str(item.get("room") or "lee"))
+        parts.append(f"[현재 사용자 호칭: {who} — 이전 호칭이 달랐더라도 반드시 '{who}'으로 부르세요]")
     lines = [f"- {c.get('name') or c.get('source', '?')}: {str(c.get('text') or '')[:200]}"
              for c in (item.get("context") or [])[-6:] if isinstance(c, dict)]
     if lines:
@@ -1081,7 +1103,13 @@ def generate_reply_with_files(
             return ("doc_extract", _clean_reply(extracted), [])
 
     must_answer = bool(item.get("must_answer"))
-    system = system_prompt(source, must_answer, room=str(item.get("room") or "lee"), active_skills=item.get("active_skills"))
+    system = system_prompt(
+        source,
+        must_answer,
+        room=str(item.get("room") or "lee"),
+        active_skills=item.get("active_skills"),
+        owner_name=item.get("owner_name"),
+    )
     user_prompt = build_user_prompt(item)
     full_prompt = f"{system}\n\n{user_prompt}"
     backends = order or order_for(source)

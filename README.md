@@ -114,7 +114,7 @@ open "$HOME/Applications/AI 비서실.app"
 ## 테스트 실행
 
 ```bash
-# 릴레이 서버 테스트 (146개, A2A · SQLite WAL · 페이지네이션 · 지연 HTML · 실시간 접속 감지 포함)
+# 릴레이 서버 테스트 (148개, A2A · SQLite WAL · 페이지네이션 · 지연 HTML · 실시간 접속 감지 포함)
 pip install -r relay/requirements-dev.txt
 pytest -q relay/tests/
 

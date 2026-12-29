@@ -505,6 +505,7 @@ final class ComposerDraftState: ObservableObject {
             if a.id == "gemini" { kw += ["제미나이"] }
             if a.id == "antigravity" { kw += ["안티그래비티", "안티"] }
             if a.id == "muse" { kw += ["뮤즈", "졸리"] }
+            if a.id == "gpt" { kw += ["챗지피티", "지피티", "openai"] }
             list.append(
                 MentionCandidate(
                     id: a.id,
