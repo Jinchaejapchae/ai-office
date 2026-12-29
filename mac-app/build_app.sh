@@ -8,7 +8,7 @@ APP_VERSION="${AI_OFFICE_APP_VERSION:-2.0}"
 # 실행 파일 이름은 영문으로 둔다. 한글 이름이면 codesign이 비정상 종료해 서명이 깨진 앱이 만들어진다.
 EXEC_NAME="AIOffice"
 BIN_OUT="$APP_DIR/Contents/MacOS/$EXEC_NAME"
-LOCAL_ICON="$SCRIPT_DIR/../web/apple-touch-icon.png"
+ICON_URL="http://localhost:8080/apple-touch-icon.png"
 
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "오류: swiftc가 설치되어 있지 않습니다. 터미널에서 'xcode-select --install'을 먼저 실행해 주세요." >&2
@@ -45,7 +45,7 @@ chmod +x "$BIN_OUT"
 ICON_ICNS="$APP_DIR/Contents/Resources/AppIcon.icns"
 if [ ! -s "$ICON_ICNS" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   TMP_ICON_DIR="$(mktemp -d)"
-  if [ -f "$LOCAL_ICON" ] && cp "$LOCAL_ICON" "$TMP_ICON_DIR/icon.png"; then
+  if curl -fsSL --max-time 8 "$ICON_URL" -o "$TMP_ICON_DIR/icon.png" 2>/dev/null; then
     ICONSET="$TMP_ICON_DIR/AppIcon.iconset"
     mkdir -p "$ICONSET"
     for sz in 16 32 64 128 256 512; do
@@ -106,10 +106,12 @@ EOF
 # Clean old executables: v1.x shell-script launcher and the Korean-named binary
 rm -f "$APP_DIR/Contents/MacOS/ai-office-launcher" "$APP_DIR/Contents/MacOS/AI 비서실"
 
-# Ad-hoc sign so Apple Silicon macOS runs the compiled binary cleanly
+# Sign so Apple Silicon macOS runs the compiled binary cleanly.
+# If AI_OFFICE_CODESIGN_ID is set (e.g. a local self-signed or Apple Development cert), macOS keeps TCC folder grants across updates.
 if command -v codesign >/dev/null 2>&1; then
   xattr -cr "$APP_DIR"  # Finder 정보가 붙어 있으면 codesign이 거부한다
-  if ! codesign --force --deep --sign - "$APP_DIR" || ! codesign --verify --deep --strict "$APP_DIR"; then
+  SIGN_ID="${AI_OFFICE_CODESIGN_ID:--}"
+  if ! codesign --force --deep --sign "$SIGN_ID" "$APP_DIR" || ! codesign --verify --deep --strict "$APP_DIR"; then
     echo "오류: 앱 서명에 실패했습니다. 이 앱은 배포하지 마세요 ($APP_DIR)." >&2
     exit 1
   fi

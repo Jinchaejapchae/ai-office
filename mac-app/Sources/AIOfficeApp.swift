@@ -573,7 +573,7 @@ struct MentionCandidate: Identifiable, Equatable {
 }
 
 enum OfficeCatalog {
-    static let defaultRelayURL = ProcessInfo.processInfo.environment["AI_OFFICE_RELAY_URL"] ?? "http://localhost:8000"
+    static let defaultRelayURL = "http://localhost:8000"
 
     static let agents: [AgentInfo] = [
         AgentInfo(id: "muse", displayName: "뮤즈", isCore: true, accent: Color(red: 0.54, green: 0.36, blue: 0.90)),
@@ -813,6 +813,11 @@ struct FeedResponse: Codable {
     let sessions: [ChatSession]?
     let local_exec: String?
     let deleted_artifacts: [String]?
+    let agent_status: [String: AgentStatusEntry]?
+}
+
+struct AgentStatusEntry: Codable {
+    let status: String?
 }
 
 struct UploadResponse: Codable {
@@ -1101,6 +1106,8 @@ final class OfficeStore: ObservableObject {
     @Published var showAgentConnectSheet: Bool = false
     @Published var connectAgentID: String = "gpt"
     @Published var localAuthStatus: [String: String] = [:]
+    /// 릴레이가 알려 준, 지금 접속해 있는 비서. 새 세션에는 아직 답이 없어 대화 기록만으로는 알 수 없다.
+    @Published var onlineAgentIDs: Set<String> = []
     @Published var showAgendas: Bool = false
     @Published var isDropTarget: Bool = false
     @Published var showExtraParticipants: Bool = false
@@ -1513,7 +1520,7 @@ final class OfficeStore: ObservableObject {
             return URL(fileURLWithPath: envDir)
         }
         return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("ai-office/worker")
+            .appendingPathComponent("claude-config/tools/ai-office")
     }
 
     init() {
@@ -1565,7 +1572,25 @@ final class OfficeStore: ObservableObject {
 
     func isAgentConnected(_ agentID: String) -> Bool {
         if let st = localAuthStatus[agentID], !st.isEmpty { return true }
+        if onlineAgentIDs.contains(agentID) { return true }
         return items.contains(where: { $0.source == agentID && !($0.reply ?? "").isEmpty })
+    }
+
+    var connectedAgentIDs: Set<String> {
+        let pendingSources = Set(pendingItems.map { $0.source })
+        var out: Set<String> = []
+        for agent in OfficeCatalog.agents {
+            if isAgentConnected(agent.id) || pendingSources.contains(agent.id) {
+                out.insert(agent.id)
+            }
+        }
+        return out
+    }
+
+    func promptConnectAgent(_ agentID: String) {
+        let name = OfficeCatalog.displayName(for: agentID)
+        showBanner("🔌 \(name) 모델이 현재 미연결 상태입니다. 먼저 연결해 주세요!")
+        openAgentConnect(for: agentID)
     }
 
     func openAgentConnect(for agentID: String) {
@@ -1704,7 +1729,24 @@ final class OfficeStore: ObservableObject {
         showBanner("터미널 로그인 창을 열었습니다")
     }
 
-    func refreshLocalBridgeState() {
+    private static let cachedReposKey = "ai_office_cached_local_repos"
+    private static let cachedReposVersionKey = "ai_office_cached_repos_app_version"
+    private static let tccProtectedHomeFolders: Set<String> = [
+        "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures", "Public", "Applications",
+    ]
+
+    func refreshLocalBridgeState(force: Bool = false) {
+        let ver = currentAppVersion
+        let defaults = UserDefaults.standard
+        if !force, defaults.string(forKey: Self.cachedReposVersionKey) == ver {
+            let cached = defaults.stringArray(forKey: Self.cachedReposKey) ?? []
+            self.localRepos = cached
+            if self.bridgeSelectedRepo.isEmpty, let first = cached.first {
+                self.bridgeSelectedRepo = first
+            }
+            return
+        }
+
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         var roots: [URL] = []
@@ -1726,14 +1768,14 @@ final class OfficeStore: ObservableObject {
                 home.appendingPathComponent("code"),
                 home.appendingPathComponent("workspace"),
                 home.appendingPathComponent("Documents/GitHub"),
-                home.appendingPathComponent("Documents"),
                 home,
             ]
         }
 
         var foundSet: Set<String> = []
         for root in roots {
-            if fm.fileExists(atPath: root.appendingPathComponent(".git").path) {
+            let isHomeRoot = (root.standardizedFileURL == home.standardizedFileURL)
+            if !isHomeRoot, fm.fileExists(atPath: root.appendingPathComponent(".git").path) {
                 foundSet.insert(root.lastPathComponent)
             }
             guard let children = try? fm.contentsOfDirectory(
@@ -1742,6 +1784,9 @@ final class OfficeStore: ObservableObject {
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for child in children {
+                if isHomeRoot, Self.tccProtectedHomeFolders.contains(child.lastPathComponent) {
+                    continue
+                }
                 if fm.fileExists(atPath: child.appendingPathComponent(".git").path) {
                     foundSet.insert(child.lastPathComponent)
                 }
@@ -1754,6 +1799,8 @@ final class OfficeStore: ObservableObject {
         if self.bridgeSelectedRepo.isEmpty, let first = sortedRepos.first {
             self.bridgeSelectedRepo = first
         }
+        defaults.set(sortedRepos, forKey: Self.cachedReposKey)
+        defaults.set(ver, forKey: Self.cachedReposVersionKey)
     }
 
     func setThemePreset(_ preset: OfficeThemePreset) {
@@ -2278,6 +2325,10 @@ final class OfficeStore: ObservableObject {
                     self.permanentlyDeletedArtifactIDs = nextDeleted
                 }
             }
+            let nextOnline = Set((decoded.agent_status ?? [:]).filter { $0.value.status == "ok" }.keys)
+            if self.onlineAgentIDs != nextOnline {
+                self.onlineAgentIDs = nextOnline
+            }
             let nextItems = decoded.items ?? []
             self.deliverReplyNotifications(for: nextItems)
             if self.items != nextItems {
@@ -2601,7 +2652,7 @@ final class OfficeStore: ObservableObject {
             return
         }
 
-        // Built-in standalone archiver (standalone local archiver)
+        // Built-in standalone archiver (for MacBooks without Claude-config, e.g. wife's MacBook)
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         df.timeZone = TimeZone(identifier: "Asia/Seoul")
@@ -3852,6 +3903,10 @@ struct SettingsPopoverView: View {
     @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var activeCategory: SettingsCategory = .chat
+    @State private var hoveredCategory: SettingsCategory? = nil
+    @Namespace private var settingsNavNS
+    @Namespace private var execModeNS
+    @Namespace private var notifyModeNS
 
     private let twoColumns = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
 
@@ -3905,12 +3960,13 @@ struct SettingsPopoverView: View {
             Divider()
 
             HStack(spacing: 0) {
-                // 왼쪽 콤팩트 카테고리 목록 (호버 또는 클릭으로 즉시 전환)
+                // 왼쪽 콤팩트 카테고리 목록 (호버 또는 클릭 시 메인과 동일한 스프링 필 이동)
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(visibleCategories) { cat in
                         let selected = (activeCategory == cat)
+                        let hovered = (hoveredCategory == cat)
                         Button {
-                            withAnimation(OfficeMotion.fast) {
+                            withAnimation(OfficeMotion.snappy) {
                                 activeCategory = cat
                             }
                         } label: {
@@ -3918,6 +3974,7 @@ struct SettingsPopoverView: View {
                                 Image(systemName: cat.systemImage)
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                                    .scaleEffect(selected ? 1.08 : (hovered ? 1.04 : 1.0))
                                     .frame(width: 18)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(cat.title)
@@ -3931,25 +3988,36 @@ struct SettingsPopoverView: View {
                                 Spacer(minLength: 4)
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.6))
-                                    .offset(x: selected ? 2 : 0)
+                                    .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(hovered ? 0.85 : 0.55))
+                                    .offset(x: selected ? 3 : (hovered ? 1.5 : 0))
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9)
-                                    .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9)
-                                    .strokeBorder(selected ? Color.accentColor.opacity(0.40) : Color.clear, lineWidth: 1)
-                            )
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 9)
+                                        .fill(Color.accentColor.opacity(0.14))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 9)
+                                                .strokeBorder(Color.accentColor.opacity(0.42), lineWidth: 1)
+                                        )
+                                        .matchedGeometryEffect(id: "activeSettingsCat", in: settingsNavNS)
+                                } else if hovered {
+                                    RoundedRectangle(cornerRadius: 9)
+                                        .fill(Color.primary.opacity(0.05))
+                                }
+                            }
                             .contentShape(Rectangle())
+                            .animation(OfficeMotion.snappy, value: selected)
+                            .animation(OfficeMotion.fast, value: hovered)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
                         .onHover { hovering in
+                            withAnimation(OfficeMotion.fast) {
+                                hoveredCategory = hovering ? cat : (hoveredCategory == cat ? nil : hoveredCategory)
+                            }
                             if hovering && activeCategory != cat {
-                                withAnimation(OfficeMotion.fast) {
+                                withAnimation(OfficeMotion.snappy) {
                                     activeCategory = cat
                                 }
                             }
@@ -3963,7 +4031,7 @@ struct SettingsPopoverView: View {
 
                 Divider()
 
-                // 오른쪽 세부 설정 패널
+                // 오른쪽 세부 설정 패널 (메인 피드와 동일한 스프링 슬라이드 + 페이드 전환)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 7) {
@@ -3995,8 +4063,18 @@ struct SettingsPopoverView: View {
                             appSettingsPane
                         }
                     }
+                    .id(activeCategory)
+                    .transition(
+                        .asymmetric(
+                            insertion: .opacity
+                                .combined(with: .offset(x: 10, y: 3))
+                                .combined(with: .scale(scale: 0.985, anchor: .topLeading)),
+                            removal: .opacity
+                        )
+                    )
                     .padding(16)
                 }
+                .animation(OfficeMotion.snappy, value: activeCategory)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
@@ -4017,92 +4095,115 @@ struct SettingsPopoverView: View {
                 .foregroundStyle(.secondary)
             LazyVGrid(columns: twoColumns, spacing: 6) {
                 radioRow(title: "🤝 전체 회의", selected: store.chatMode == .meeting) {
-                    store.chatMode = .meeting
+                    withAnimation(OfficeMotion.snappy) {
+                        store.chatMode = .meeting
+                    }
                 }
                 radioRow(title: "1:1 대화", selected: store.chatMode == .oneOnOne) {
-                    store.chatMode = .oneOnOne
+                    withAnimation(OfficeMotion.snappy) {
+                        store.chatMode = .oneOnOne
+                    }
                 }
             }
         }
 
-        if store.chatMode == .meeting {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("참가 비서")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-                LazyVGrid(columns: twoColumns, spacing: 6) {
-                    ForEach(OfficeCatalog.coreAgents) { agent in
-                        checkRow(title: agent.displayName, checked: store.selectedParticipants.contains(agent.id)) {
-                            toggleParticipant(agent.id)
-                        }
-                    }
-                }
-                DisclosureGroup("다른 비서 더 보기 (6명)", isExpanded: $store.showExtraParticipants) {
-                    LazyVGrid(columns: twoColumns, spacing: 6) {
-                        ForEach(OfficeCatalog.extraAgents) { agent in
-                            checkRow(title: agent.displayName, checked: store.selectedParticipants.contains(agent.id)) {
-                                toggleParticipant(agent.id)
+        Group {
+            if store.chatMode == .meeting {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("참가 비서")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        LazyVGrid(columns: twoColumns, spacing: 6) {
+                            ForEach(OfficeCatalog.coreAgents) { agent in
+                                checkRow(title: agent.displayName, checked: store.selectedParticipants.contains(agent.id)) {
+                                    withAnimation(OfficeMotion.fast) {
+                                        toggleParticipant(agent.id)
+                                    }
+                                }
                             }
                         }
-                    }
-                    .padding(.top, 6)
-                }
-                .font(.caption.bold())
-                .foregroundStyle(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("토론 방식")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-                LazyVGrid(columns: twoColumns, spacing: 6) {
-                    radioRow(title: "자유 토론", selected: store.discussionMode == .free) {
-                        store.discussionMode = .free
-                    }
-                    radioRow(title: "순서제", selected: store.discussionMode == .round) {
-                        store.discussionMode = .round
-                    }
-                }
-            }
-
-            if store.activeMeeting != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("진행 중 회의")
+                        DisclosureGroup("다른 비서 더 보기 (6명)", isExpanded: $store.showExtraParticipants.animation(OfficeMotion.snappy)) {
+                            LazyVGrid(columns: twoColumns, spacing: 6) {
+                                ForEach(OfficeCatalog.extraAgents) { agent in
+                                    checkRow(title: agent.displayName, checked: store.selectedParticipants.contains(agent.id)) {
+                                        withAnimation(OfficeMotion.fast) {
+                                            toggleParticipant(agent.id)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
-                    Button("회의 종료", role: .destructive) {
-                        dismiss()
-                        Task { await store.endMeeting() }
                     }
-                    .buttonStyle(.bordered)
-                }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("1:1 대상 비서")
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-                LazyVGrid(columns: twoColumns, spacing: 6) {
-                    ForEach(OfficeCatalog.coreAgents) { agent in
-                        radioRow(title: agent.displayName, selected: store.oneOnOneTarget == agent.id) {
-                            store.oneOnOneTarget = agent.id
-                        }
-                    }
-                }
-                DisclosureGroup("다른 비서 더 보기 (6명)", isExpanded: $store.showExtraOneOnOne) {
-                    LazyVGrid(columns: twoColumns, spacing: 6) {
-                        ForEach(OfficeCatalog.extraAgents) { agent in
-                            radioRow(title: agent.displayName, selected: store.oneOnOneTarget == agent.id) {
-                                store.oneOnOneTarget = agent.id
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("토론 방식")
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                        LazyVGrid(columns: twoColumns, spacing: 6) {
+                            radioRow(title: "자유 토론", selected: store.discussionMode == .free) {
+                                withAnimation(OfficeMotion.fast) {
+                                    store.discussionMode = .free
+                                }
+                            }
+                            radioRow(title: "순서제", selected: store.discussionMode == .round) {
+                                withAnimation(OfficeMotion.fast) {
+                                    store.discussionMode = .round
+                                }
                             }
                         }
                     }
-                    .padding(.top, 6)
+
+                    if store.activeMeeting != nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("진행 중 회의")
+                                .font(.caption.bold())
+                                .foregroundStyle(.secondary)
+                            Button("회의 종료", role: .destructive) {
+                                dismiss()
+                                Task { await store.endMeeting() }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 }
-                .font(.caption.bold())
-                .foregroundStyle(.secondary)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("1:1 대상 비서")
+                        .font(.caption.bold())
+                        .foregroundStyle(.secondary)
+                    LazyVGrid(columns: twoColumns, spacing: 6) {
+                        ForEach(OfficeCatalog.coreAgents) { agent in
+                            radioRow(title: agent.displayName, selected: store.oneOnOneTarget == agent.id) {
+                                withAnimation(OfficeMotion.fast) {
+                                    store.oneOnOneTarget = agent.id
+                                }
+                            }
+                        }
+                    }
+                    DisclosureGroup("다른 비서 더 보기 (6명)", isExpanded: $store.showExtraOneOnOne.animation(OfficeMotion.snappy)) {
+                        LazyVGrid(columns: twoColumns, spacing: 6) {
+                            ForEach(OfficeCatalog.extraAgents) { agent in
+                                radioRow(title: agent.displayName, selected: store.oneOnOneTarget == agent.id) {
+                                    withAnimation(OfficeMotion.fast) {
+                                        store.oneOnOneTarget = agent.id
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+        .animation(OfficeMotion.snappy, value: store.chatMode)
     }
 
     @ViewBuilder
@@ -4115,7 +4216,7 @@ struct SettingsPopoverView: View {
                 ForEach(LocalExecMode.allCases) { mode in
                     let selected = (store.localExecMode == mode)
                     Button {
-                        withAnimation(OfficeMotion.fast) {
+                        withAnimation(OfficeMotion.snappy) {
                             store.setLocalExecMode(mode)
                         }
                     } label: {
@@ -4124,14 +4225,24 @@ struct SettingsPopoverView: View {
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(selected ? Color.accentColor.opacity(0.50) : Color.primary.opacity(0.10), lineWidth: 1)
-                            )
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.accentColor.opacity(0.16))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .strokeBorder(Color.accentColor.opacity(0.52), lineWidth: 1)
+                                        )
+                                        .matchedGeometryEffect(id: "execModePill", in: execModeNS)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.primary.opacity(0.04))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                                        )
+                                }
+                            }
                     }
                     .buttonStyle(SnappyPressButtonStyle(scale: 0.96))
                 }
@@ -4139,6 +4250,9 @@ struct SettingsPopoverView: View {
             Text(store.localExecMode.caption)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .id(store.localExecMode)
+                .transition(.opacity)
+                .animation(OfficeMotion.fast, value: store.localExecMode)
         }
 
         Divider()
@@ -4149,10 +4263,14 @@ struct SettingsPopoverView: View {
                 .foregroundStyle(.secondary)
             LazyVGrid(columns: twoColumns, spacing: 6) {
                 radioRow(title: "승인 후 작업", selected: !store.bridgeWorkMode) {
-                    store.setBridgeWorkMode(false)
+                    withAnimation(OfficeMotion.fast) {
+                        store.setBridgeWorkMode(false)
+                    }
                 }
                 radioRow(title: "[작업] 즉시", selected: store.bridgeWorkMode) {
-                    store.setBridgeWorkMode(true)
+                    withAnimation(OfficeMotion.fast) {
+                        store.setBridgeWorkMode(true)
+                    }
                 }
             }
             HStack(spacing: 6) {
@@ -4174,7 +4292,7 @@ struct SettingsPopoverView: View {
                     }
                     Divider()
                     Button("저장소 목록 새로고침") {
-                        store.refreshLocalBridgeState()
+                        store.refreshLocalBridgeState(force: true)
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -4217,7 +4335,7 @@ struct SettingsPopoverView: View {
                 ForEach(NotifyMode.allCases) { m in
                     let selected = (store.notifyMode == m)
                     Button {
-                        withAnimation(OfficeMotion.fast) {
+                        withAnimation(OfficeMotion.snappy) {
                             store.setNotifyMode(m)
                         }
                     } label: {
@@ -4226,14 +4344,24 @@ struct SettingsPopoverView: View {
                             .lineLimit(1)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(selected ? Color.accentColor.opacity(0.50) : Color.primary.opacity(0.10), lineWidth: 1)
-                            )
+                            .background {
+                                if selected {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.accentColor.opacity(0.16))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .strokeBorder(Color.accentColor.opacity(0.52), lineWidth: 1)
+                                        )
+                                        .matchedGeometryEffect(id: "notifyModePill", in: notifyModeNS)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.primary.opacity(0.04))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                                        )
+                                }
+                            }
                     }
                     .buttonStyle(SnappyPressButtonStyle(scale: 0.96))
                 }
@@ -4253,7 +4381,7 @@ struct SettingsPopoverView: View {
                 let selected = (store.themePreset == preset)
                 let swatch = preset.accentColor(colorScheme)
                 Button {
-                    withAnimation(OfficeMotion.fast) {
+                    withAnimation(OfficeMotion.snappy) {
                         store.setThemePreset(preset)
                     }
                 } label: {
@@ -4261,12 +4389,14 @@ struct SettingsPopoverView: View {
                         Circle()
                             .fill(swatch)
                             .frame(width: 10, height: 10)
+                            .scaleEffect(selected ? 1.18 : 1.0)
                         Text(preset.displayName)
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(swatch)
+                                .transition(.scale(scale: 0.55).combined(with: .opacity))
                         }
                     }
                     .padding(.horizontal, 12)
@@ -4279,6 +4409,7 @@ struct SettingsPopoverView: View {
                         RoundedRectangle(cornerRadius: 10)
                             .strokeBorder(selected ? swatch.opacity(0.55) : Color.primary.opacity(0.10), lineWidth: 1)
                     )
+                    .animation(OfficeMotion.snappy, value: selected)
                 }
                 .buttonStyle(SnappyPressButtonStyle(scale: 0.97))
             }
@@ -4855,10 +4986,6 @@ struct ContentView: View {
             AppUpdateBannerView()
                 .environmentObject(store)
 
-            activeAgentsStrip
-
-            Divider()
-
             FeedScrollSectionView()
                 .environmentObject(store)
 
@@ -4936,6 +5063,9 @@ struct ContentView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
+            // 연결 상태 · 빠른 멘션 바를 입력창 바로 위로 배치 (웹앱과 통일)
+            activeAgentsStrip
+
             ComposerBarView(composer: store.composerState)
                 .environmentObject(store)
         }
@@ -4948,11 +5078,15 @@ struct ContentView: View {
             HStack(spacing: 6) {
                 ForEach(agents) { agent in
                     let isBusy = pendingSources.contains(agent.id)
-                    let connected = store.isAgentConnected(agent.id)
+                    let connected = store.isAgentConnected(agent.id) || isBusy
                     let dotColor: Color = isBusy ? .orange : (connected ? .green : .secondary.opacity(0.55))
                     HStack(spacing: 5) {
                         Button {
-                            store.insertMention(for: agent.id)
+                            if connected {
+                                store.insertMention(for: agent.id)
+                            } else {
+                                store.promptConnectAgent(agent.id)
+                            }
                         } label: {
                             HStack(spacing: 5) {
                                 AgentAvatarBadge(source: agent.id, size: 18)
@@ -4961,16 +5095,16 @@ struct ContentView: View {
                                     .frame(width: 6, height: 6)
                                 Text(agent.displayName)
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(connected ? .primary : .secondary)
                                     .lineLimit(1)
                             }
                         }
                         .buttonStyle(.plain)
-                        .help("\(agent.displayName) 호출하기 (@멘션 입력)")
+                        .help(connected ? "\(agent.displayName) 호출하기 (@멘션 입력)" : "\(agent.displayName) 미연결 — 클릭해 연결 설정 열기")
 
-                        if !agent.isCore && !connected && !isBusy {
+                        if !connected {
                             Button("연결") {
-                                store.openAgentConnect(for: agent.id)
+                                store.promptConnectAgent(agent.id)
                             }
                             .buttonStyle(.plain)
                             .font(.system(size: 10.5, weight: .bold))
@@ -4989,13 +5123,15 @@ struct ContentView: View {
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(agent.accent.opacity(isBusy ? 0.45 : 0.16), lineWidth: 1)
+                            .strokeBorder(agent.accent.opacity(isBusy ? 0.45 : (connected ? 0.18 : 0.08)), lineWidth: 1)
                     )
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
         }
+        .background(.bar)
     }
 
 
