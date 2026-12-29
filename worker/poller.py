@@ -853,7 +853,11 @@ def process_once(
                 return
 
         if sensitive:
-            who = "lee님" if str(item.get("room") or "lee").strip().lower() in ("", "lee", "default") else "사용자님"
+            raw_owner = " ".join(str(item.get("owner_name") or "").split()).strip().lstrip("@").strip()
+            if raw_owner:
+                who = raw_owner if raw_owner.endswith("님") else f"{raw_owner}님"
+            else:
+                who = "lee님" if str(item.get("room") or "lee").strip().lower() in ("", "lee", "default") else "사용자님"
             finish(item, "asked_lee", (
                 f"{who}, 메일·결제·삭제·게시·예약이나 민감 정보가 포함된 요청은 바로 실행하지 않아요. "
                 "진행해도 괜찮을지 한 번만 확인해 주세요! (근거: 비서실 안전 규칙 5번)"
@@ -900,7 +904,12 @@ def process_once(
         else:
             # Answer anyway: a silent failure would hold the floor and look like nobody heard.
             notify_macos(f"AI 비서실 ({source})", f"자동응답 실패 · 새 지시: {msg[:70]}")
-            finish(item, "handler_failed", FAILED_NOTICE)
+            raw_owner = " ".join(str(item.get("owner_name") or "").split()).strip().lstrip("@").strip()
+            fail_msg = FAILED_NOTICE
+            if raw_owner:
+                who = raw_owner if raw_owner.endswith("님") else f"{raw_owner}님"
+                fail_msg = FAILED_NOTICE.replace("lee님", who)
+            finish(item, "handler_failed", fail_msg)
 
     for item in items:
         item_id = str(item.get("id") or "")

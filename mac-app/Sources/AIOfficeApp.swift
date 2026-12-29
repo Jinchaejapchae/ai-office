@@ -585,7 +585,7 @@ enum OfficeCatalog {
         AgentInfo(id: "click", displayName: "클릭", isCore: false, accent: Color(red: 0.85, green: 0.55, blue: 0.12)),
         AgentInfo(id: "butjjang", displayName: "붓짱", isCore: false, accent: Color(red: 0.90, green: 0.45, blue: 0.58)),
         AgentInfo(id: "bird", displayName: "버드", isCore: false, accent: Color(red: 0.20, green: 0.64, blue: 0.68)),
-        AgentInfo(id: "gpt", displayName: "챗지피티", isCore: false, accent: Color.secondary),
+        AgentInfo(id: "gpt", displayName: "ChatGPT", isCore: false, accent: Color(red: 0.06, green: 0.64, blue: 0.50)),
     ]
 
     static let coreAgents: [AgentInfo] = agents.filter { $0.isCore }
@@ -815,6 +815,9 @@ struct FeedResponse: Codable {
     let agendas: [AgendaItem]?
     let sessions: [ChatSession]?
     let local_exec: String?
+    let owner_name: String?
+    let owner_nickname: String?
+    let owner_default_name: String?
     let deleted_artifacts: [String]?
     let agent_status: [String: AgentStatusEntry]?
     let has_more: Bool?
@@ -1173,6 +1176,10 @@ final class OfficeStore: ObservableObject {
     @Published var skillGitHubDraft: String = ""
     @Published var isMutatingSkill: Bool = false
     @Published var skillStatusHint: String = ""
+    @Published var ownerDisplayName: String = ""
+    @Published var ownerNicknameDraft: String = ""
+    @Published var ownerDefaultName: String = ""
+    @Published var isSavingNickname: Bool = false
     @Published var feedHasMoreOnServer: Bool = false
     @Published var isLoadingOlderMessages: Bool = false
     @Published var loadedHTMLArtifacts: [String: String] = [:]
@@ -2353,6 +2360,51 @@ final class OfficeStore: ObservableObject {
         return "기본 회의실"
     }
 
+    func displayName(for source: String) -> String {
+        if source == "web", !ownerDisplayName.isEmpty {
+            return ownerDisplayName
+        }
+        return OfficeCatalog.displayName(for: source)
+    }
+
+    var formattedOwnerCallName: String {
+        let base = ownerDisplayName.isEmpty ? (ownerDefaultName.isEmpty ? "대표님" : ownerDefaultName) : ownerDisplayName
+        return base.hasSuffix("님") ? base : "\(base)님"
+    }
+
+    func saveOwnerNickname(_ raw: String) async {
+        guard !isSavingNickname else { return }
+        let nick = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .prefix(24)
+        let cleaned = String(nick)
+        isSavingNickname = true
+        defer { isSavingNickname = false }
+        do {
+            let req = try makeRequest(
+                path: "/api/chat/profile/nickname",
+                method: "POST",
+                jsonBody: ["nickname": cleaned]
+            )
+            let data = try await performData(req)
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let eff = obj["owner_name"] as? String, !eff.isEmpty {
+                    self.ownerDisplayName = eff
+                }
+                if let defName = obj["default_name"] as? String, !defName.isEmpty {
+                    self.ownerDefaultName = defName
+                }
+                self.ownerNicknameDraft = (obj["nickname"] as? String) ?? cleaned
+            }
+            self.lastFeedETag = nil
+            let call = formattedOwnerCallName
+            showBanner(cleaned.isEmpty ? "구글 아이디 기본 호칭(\(call))으로 초기화했습니다." : "닉네임을 '\(ownerDisplayName)'(호칭: \(call))으로 저장했습니다.")
+            await refreshFeed()
+        } catch {
+            errorMessage = "닉네임 저장 실패: \(error.localizedDescription)"
+        }
+    }
+
     func selectSession(_ id: String) {
         let target = id.isEmpty ? "default" : id
         let changed = (target != currentSessionID)
@@ -2528,6 +2580,15 @@ final class OfficeStore: ObservableObject {
             if let rawExec = decoded.local_exec, let parsedExec = LocalExecMode(rawValue: rawExec), self.localExecMode != parsedExec {
                 self.localExecMode = parsedExec
                 UserDefaults.standard.set(parsedExec.rawValue, forKey: "ai_office_local_exec_mode")
+            }
+            if let effOwner = decoded.owner_name, !effOwner.isEmpty, self.ownerDisplayName != effOwner {
+                self.ownerDisplayName = effOwner
+            }
+            if let defOwner = decoded.owner_default_name, !defOwner.isEmpty, self.ownerDefaultName != defOwner {
+                self.ownerDefaultName = defOwner
+            }
+            if let srvNick = decoded.owner_nickname, !self.showSettings, self.ownerNicknameDraft != srvNick {
+                self.ownerNicknameDraft = srvNick
             }
             if let list = decoded.sessions, !list.isEmpty {
                 if self.sessions != list {
@@ -3947,7 +4008,7 @@ struct MessageRowView: View {
                     if !isOwner {
                         AgentAvatarBadge(source: item.source, size: 22)
                     }
-                    Text(OfficeCatalog.displayName(for: item.source))
+                    Text(store.displayName(for: item.source))
                         .font(.system(size: 12.5, weight: .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -3967,7 +4028,7 @@ struct MessageRowView: View {
                             let preview = String(bodyText.prefix(70))
                             store.replyTarget = ReplyDraft(
                                 id: item.id,
-                                senderName: OfficeCatalog.displayName(for: item.source),
+                                senderName: store.displayName(for: item.source),
                                 preview: preview
                             )
                         } label: {
@@ -4421,6 +4482,42 @@ struct SettingsPopoverView: View {
 
     @ViewBuilder
     private var chatSettingsPane: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("내 닉네임 (비서 호칭)")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                TextField(
+                    store.ownerDefaultName.isEmpty ? "기본: 구글 아이디" : "기본: \(store.ownerDefaultName)",
+                    text: $store.ownerNicknameDraft
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+                .onSubmit {
+                    Task { await store.saveOwnerNickname(store.ownerNicknameDraft) }
+                }
+                Button("저장") {
+                    Task { await store.saveOwnerNickname(store.ownerNicknameDraft) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(store.isSavingNickname)
+                Button("기본값") {
+                    store.ownerNicknameDraft = ""
+                    Task { await store.saveOwnerNickname("") }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.isSavingNickname)
+                .help("구글 아이디 기본 호칭으로 초기화")
+            }
+            Text("현재 비서 호칭: \(store.formattedOwnerCallName) · 닉네임을 변경하면 다음 답변부터 즉시 새 호칭으로 부릅니다.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+
+        Divider()
+
         VStack(alignment: .leading, spacing: 6) {
             Text("대화 방식")
                 .font(.caption.bold())
