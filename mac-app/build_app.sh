@@ -68,6 +68,8 @@ swiftc \
   -framework SwiftUI \
   -framework AppKit \
   -framework WebKit \
+  -framework AVKit \
+  -framework AVFoundation \
   -framework UniformTypeIdentifiers \
   -framework UserNotifications \
   "$SRC_DIR"/*.swift \
