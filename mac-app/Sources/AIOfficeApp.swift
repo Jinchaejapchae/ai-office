@@ -750,6 +750,7 @@ struct ConclusionData: Codable, Hashable {
 struct ChatItem: Codable, Hashable, Identifiable {
     let id: String
     let seq: Int?
+    let display_seq: Int?
     let source: String
     let kind: String?
     let status: String?
@@ -796,6 +797,7 @@ struct ChatSession: Codable, Hashable, Identifiable {
     let created_at: String?
     let updated_at: String?
     let message_count: Int?
+    var archived: Bool? = nil
 }
 
 struct SessionMutationResponse: Codable {
@@ -814,6 +816,13 @@ struct FeedResponse: Codable {
     let local_exec: String?
     let deleted_artifacts: [String]?
     let agent_status: [String: AgentStatusEntry]?
+    let has_more: Bool?
+    let oldest_seq: Int?
+    let newest_seq: Int?
+    let delta: Bool?
+    let cleared_before_seq: Int?
+    let total_session_items: Int?
+    let archived_sessions_count: Int?
 }
 
 struct AgentStatusEntry: Codable {
@@ -1153,6 +1162,10 @@ final class OfficeStore: ObservableObject {
     @Published var skillGitHubDraft: String = ""
     @Published var isMutatingSkill: Bool = false
     @Published var skillStatusHint: String = ""
+    @Published var feedHasMoreOnServer: Bool = false
+    @Published var isLoadingOlderMessages: Bool = false
+    @Published var loadedHTMLArtifacts: [String: String] = [:]
+    @Published var archivedSessionsCount: Int = 0
     private var notifiedItemIDs: Set<String> = []
     private var hasHydratedNotifications: Bool = false
 
@@ -1165,7 +1178,14 @@ final class OfficeStore: ObservableObject {
     private var updateCheckTask: Task<Void, Never>? = nil
     private var sseConnected: Bool = false
     private var lastFeedETag: String? = nil
+    private static let feedPageSize: Int = 60
+    private var feedOldestSeq: Int? = nil
+    private var feedNewestSeq: Int? = nil
+    private var feedLastClearedBeforeSeq: Int = 0
+    private var inFlightHTMLArtifactIDs: Set<String> = []
     private var cachedAllArtifacts: [WorkspaceArtifact] = []
+    private var cachedItemArtifactsByItemID: [String: [WorkspaceArtifact]] = [:]
+    private var cachedItemSignatureByItemID: [String: String] = [:]
     private var cachedCodeArtifactsByItemID: [String: [WorkspaceArtifact]] = [:]
     private var cachedCleanedTextByItemID: [String: String] = [:]
     private(set) var cachedFeedRows: [FeedRowModel] = []
@@ -1262,25 +1282,116 @@ final class OfficeStore: ObservableObject {
         return rawBody
     }
 
-    private func rebuildArtifactCaches(for items: [ChatItem]) {
-        cachedAllArtifacts = ArtifactExtractor.extract(from: items, includeDocs: false)
-        var byID: [String: [WorkspaceArtifact]] = [:]
-        var cleaned: [String: String] = [:]
+    private static let offloadedHTMLRegex = try? NSRegularExpression(
+        pattern: #"<!--\s*ai-office-html-artifact:(ha_[0-9a-fA-F]{16,32})\s*-->"#,
+        options: []
+    )
+
+    func offloadedHTMLArtifactID(in content: String?) -> String? {
+        guard let content, content.contains("ai-office-html-artifact:"), let re = Self.offloadedHTMLRegex else {
+            return nil
+        }
+        let ns = content as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        guard let match = re.firstMatch(in: content, options: [], range: range), match.numberOfRanges >= 2 else {
+            return nil
+        }
+        return ns.substring(with: match.range(at: 1))
+    }
+
+    func loadOffloadedHTMLArtifactIfNeeded(_ artifactID: String) async {
+        guard !artifactID.isEmpty, !apiKey.isEmpty else { return }
+        if loadedHTMLArtifacts[artifactID] != nil || inFlightHTMLArtifactIDs.contains(artifactID) {
+            return
+        }
+        inFlightHTMLArtifactIDs.insert(artifactID)
+        defer { inFlightHTMLArtifactIDs.remove(artifactID) }
+        do {
+            let req = try makeRequest(path: "/api/chat/html-artifact/\(artifactID)")
+            let data = try await performData(req)
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let html = obj["html"] as? String, !html.isEmpty {
+                loadedHTMLArtifacts[artifactID] = html
+            } else if let raw = String(data: data, encoding: .utf8), !raw.isEmpty {
+                loadedHTMLArtifacts[artifactID] = raw
+            }
+        } catch {
+            // Keep unloaded so user can retry on next preview/export
+        }
+    }
+
+    func resolveInlineContentAsync(for art: WorkspaceArtifact) async -> String? {
+        guard let inline = art.inlineContent else { return nil }
+        if let hid = offloadedHTMLArtifactID(in: inline) {
+            if let cached = loadedHTMLArtifacts[hid] { return cached }
+            await loadOffloadedHTMLArtifactIfNeeded(hid)
+            return loadedHTMLArtifacts[hid] ?? inline
+        }
+        return inline
+    }
+
+    private func itemCacheSignature(_ item: ChatItem) -> String {
+        let raw = (item.source == "web") ? (item.message ?? "") : (item.reply ?? "")
+        let attCount = item.attachments?.count ?? 0
+        return "\(item.status ?? "")|\(item.display_seq ?? item.seq ?? 0)|\(raw.count)|\(attCount)"
+    }
+
+    private func rebuildArtifactCaches(for items: [ChatItem], changedItemIDs: Set<String>? = nil) {
+        if items.isEmpty {
+            cachedAllArtifacts = []
+            cachedItemArtifactsByItemID = [:]
+            cachedItemSignatureByItemID = [:]
+            cachedCodeArtifactsByItemID = [:]
+            cachedCleanedTextByItemID = [:]
+            cachedPendingItems = []
+            cachedFeedRows = []
+            cachedFeedBottomKey = "0||0||0"
+            return
+        }
+
+        let liveIDs = Set(items.map { $0.id })
+        if cachedItemSignatureByItemID.count > liveIDs.count + 40 {
+            cachedItemArtifactsByItemID = cachedItemArtifactsByItemID.filter { liveIDs.contains($0.key) }
+            cachedItemSignatureByItemID = cachedItemSignatureByItemID.filter { liveIDs.contains($0.key) }
+            cachedCodeArtifactsByItemID = cachedCodeArtifactsByItemID.filter { liveIDs.contains($0.key) }
+            cachedCleanedTextByItemID = cachedCleanedTextByItemID.filter { liveIDs.contains($0.key) }
+        }
+
         for item in items {
+            let sig = itemCacheSignature(item)
+            let forced = changedItemIDs?.contains(item.id) ?? false
+            if !forced && cachedItemSignatureByItemID[item.id] == sig {
+                continue
+            }
+            cachedItemSignatureByItemID[item.id] = sig
             let raw = (item.source == "web") ? (item.message ?? "") : (item.reply ?? "")
-            if raw.contains("```") {
+            let hasAttachments = !(item.attachments ?? []).isEmpty
+            if raw.contains("```") || hasAttachments {
                 let extracted = ArtifactExtractor.extract(from: [item], includeDocs: false)
+                cachedItemArtifactsByItemID[item.id] = extracted
                 let inlineOnly = extracted.filter { art in art.inlineContent != nil }
                 if !inlineOnly.isEmpty {
-                    byID[item.id] = inlineOnly
+                    cachedCodeArtifactsByItemID[item.id] = inlineOnly
+                } else {
+                    cachedCodeArtifactsByItemID.removeValue(forKey: item.id)
                 }
-                cleaned[item.id] = ArtifactExtractor.stripVisualBlocks(from: raw)
+                cachedCleanedTextByItemID[item.id] = raw.contains("```")
+                    ? ArtifactExtractor.stripVisualBlocks(from: raw)
+                    : raw
             } else {
-                cleaned[item.id] = raw
+                cachedItemArtifactsByItemID.removeValue(forKey: item.id)
+                cachedCodeArtifactsByItemID.removeValue(forKey: item.id)
+                cachedCleanedTextByItemID[item.id] = raw
             }
         }
-        cachedCodeArtifactsByItemID = byID
-        cachedCleanedTextByItemID = cleaned
+
+        var allArts: [WorkspaceArtifact] = []
+        for item in items.reversed() {
+            if let perItem = cachedItemArtifactsByItemID[item.id], !perItem.isEmpty {
+                allArts.append(contentsOf: perItem)
+            }
+        }
+        cachedAllArtifacts = allArts
 
         var seenPending = Set<String>()
         var nextPending: [ChatItem] = []
@@ -1337,6 +1448,11 @@ final class OfficeStore: ObservableObject {
             workspaceTab = .preview
             showWorkspace = true
         }
+        if let hid = offloadedHTMLArtifactID(in: art.inlineContent) {
+            Task { [weak self] in
+                await self?.loadOffloadedHTMLArtifactIfNeeded(hid)
+            }
+        }
         if let path = art.attachmentPath, previewAttachmentID != art.id {
             previewAttachmentData = nil
             previewAttachmentID = art.id
@@ -1353,7 +1469,13 @@ final class OfficeStore: ObservableObject {
     }
 
     func ensureSelectedAttachmentLoaded() {
-        guard let art = selectedArtifact, let path = art.attachmentPath else { return }
+        guard let art = selectedArtifact else { return }
+        if let hid = offloadedHTMLArtifactID(in: art.inlineContent) {
+            Task { [weak self] in
+                await self?.loadOffloadedHTMLArtifactIfNeeded(hid)
+            }
+        }
+        guard let path = art.attachmentPath else { return }
         if previewAttachmentID == art.id && (previewAttachmentData != nil || isLoadingPreview) {
             return
         }
@@ -1378,7 +1500,7 @@ final class OfficeStore: ObservableObject {
             guard response == .OK, let destURL = panel.url, let self else { return }
             Task { @MainActor in
                 do {
-                    if let inline = art.inlineContent {
+                    if let inline = await self.resolveInlineContentAsync(for: art) {
                         let payloadText = (art.kind == .markdownDoc)
                             ? ArtifactExtractor.wrapHTML(for: art, rawText: inline)
                             : inline
@@ -1407,28 +1529,33 @@ final class OfficeStore: ObservableObject {
     }
 
     func openArtifactInBrowser(_ art: WorkspaceArtifact) {
-        guard let inline = art.inlineContent else {
+        guard art.inlineContent != nil else {
             if let path = art.attachmentPath, let url = attachmentFullURL(path) {
                 NSWorkspace.shared.open(url)
             }
             return
         }
-        let html = ArtifactExtractor.wrapHTML(for: art, rawText: inline)
-        let safeName = art.filename.replacingOccurrences(of: "/", with: "_")
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ai-office-\(safeName).html")
-        do {
-            try html.write(to: tmp, atomically: true, encoding: .utf8)
-            NSWorkspace.shared.open(tmp)
-        } catch {
-            errorMessage = "브라우저 열기 실패: \(error.localizedDescription)"
+        Task { @MainActor in
+            guard let inline = await self.resolveInlineContentAsync(for: art) else { return }
+            let html = ArtifactExtractor.wrapHTML(for: art, rawText: inline)
+            let safeName = art.filename.replacingOccurrences(of: "/", with: "_")
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ai-office-\(safeName).html")
+            do {
+                try html.write(to: tmp, atomically: true, encoding: .utf8)
+                NSWorkspace.shared.open(tmp)
+            } catch {
+                self.errorMessage = "브라우저 열기 실패: \(error.localizedDescription)"
+            }
         }
     }
 
     func copyArtifactContent(_ art: WorkspaceArtifact) {
-        if let inline = art.inlineContent {
+        guard art.inlineContent != nil else { return }
+        Task { @MainActor in
+            guard let inline = await self.resolveInlineContentAsync(for: art) else { return }
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(inline, forType: .string)
-            showBanner("내용을 클립보드에 복사했습니다.")
+            self.showBanner("내용을 클립보드에 복사했습니다.")
         }
     }
 
@@ -1455,7 +1582,7 @@ final class OfficeStore: ObservableObject {
                         }
                         usedNames.insert(fname)
                         let fileURL = tmpDir.appendingPathComponent(fname)
-                        if let inline = art.inlineContent {
+                        if let inline = await self.resolveInlineContentAsync(for: art) {
                             let content = (art.kind == .markdownDoc)
                                 ? ArtifactExtractor.wrapHTML(for: art, rawText: inline)
                                 : inline
@@ -1482,6 +1609,73 @@ final class OfficeStore: ObservableObject {
                 }
             }
         }
+    }
+
+    private struct FeedDiskSnapshot: Codable {
+        let sessionID: String
+        let savedAt: Double
+        let items: [ChatItem]
+        let sessions: [ChatSession]?
+        let oldestSeq: Int?
+        let newestSeq: Int?
+        let hasMore: Bool
+    }
+
+    private func feedSnapshotURL(for sid: String) -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("ai-office-feed-cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
+        let safe = sid.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        return dir.appendingPathComponent("feed-\(String(safe)).json")
+    }
+
+    private func saveFeedSnapshot(for sid: String) {
+        let tail = Array(items.suffix(Self.feedPageSize))
+        let snap = FeedDiskSnapshot(
+            sessionID: sid,
+            savedAt: Date().timeIntervalSince1970,
+            items: tail,
+            sessions: sessions,
+            oldestSeq: tail.first?.seq ?? feedOldestSeq,
+            newestSeq: feedNewestSeq ?? tail.last?.seq,
+            hasMore: feedHasMoreOnServer
+        )
+        let url = feedSnapshotURL(for: sid)
+        guard let encoded = try? JSONEncoder().encode(snap) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            try? encoded.write(to: url, options: .atomic)
+        }
+    }
+
+    @discardableResult
+    private func hydrateFeedFromSnapshot(for sid: String) -> Bool {
+        let url = feedSnapshotURL(for: sid)
+        guard let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(FeedDiskSnapshot.self, from: data),
+              snap.sessionID == sid,
+              Date().timeIntervalSince1970 - snap.savedAt < 7 * 86400,
+              !snap.items.isEmpty else {
+            return false
+        }
+        if let cachedSessions = snap.sessions, !cachedSessions.isEmpty, self.sessions.count <= 1 {
+            self.sessions = cachedSessions
+        }
+        self.feedOldestSeq = snap.oldestSeq ?? snap.items.first?.seq
+        self.feedNewestSeq = snap.newestSeq ?? snap.items.last?.seq
+        self.feedHasMoreOnServer = snap.hasMore
+        self.rebuildArtifactCaches(for: snap.items)
+        self.items = snap.items
+        return true
+    }
+
+    private func resetFeedPaginationCursors() {
+        lastFeedETag = nil
+        feedOldestSeq = nil
+        feedNewestSeq = nil
+        feedHasMoreOnServer = false
+        feedLastClearedBeforeSeq = 0
     }
 
     func inspectZipListing(_ data: Data) -> String {
@@ -1533,6 +1727,7 @@ final class OfficeStore: ObservableObject {
             self.selectedParticipants = Set(saved)
         }
         loadSavedAPIKey()
+        hydrateFeedFromSnapshot(for: currentSessionID)
         refreshLocalBridgeState()
         refreshLocalAgentAuthStatus()
     }
@@ -2154,12 +2349,14 @@ final class OfficeStore: ObservableObject {
         selectedArtifactID = nil
         previewAttachmentData = nil
         previewAttachmentID = nil
-        lastFeedETag = nil
+        resetFeedPaginationCursors()
         hasHydratedNotifications = false
         if changed {
             hasLoadedFeedOnce = false
-            rebuildArtifactCaches(for: [])
-            items = []
+            if !hydrateFeedFromSnapshot(for: target) {
+                rebuildArtifactCaches(for: [])
+                items = []
+            }
         }
         Task { await refreshFeed() }
     }
@@ -2272,13 +2469,23 @@ final class OfficeStore: ObservableObject {
 
     func refreshFeed() async {
         guard !apiKey.isEmpty else { return }
+        let requestedSid = currentSessionID
+        let useDelta = hasLoadedFeedOnce && (feedNewestSeq != nil)
         do {
-            let encodedSid = currentSessionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
-            var req = try makeRequest(path: "/api/chat/feed?session_id=\(encodedSid)")
+            let encodedSid = requestedSid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
+            let path: String
+            if useDelta, let afterSeq = feedNewestSeq {
+                path = "/api/chat/feed?session_id=\(encodedSid)&after_seq=\(afterSeq)&compact_html=1"
+            } else {
+                path = "/api/chat/feed?session_id=\(encodedSid)&limit=\(Self.feedPageSize)&compact_html=1"
+            }
+            var req = try makeRequest(path: path)
             if let etag = lastFeedETag {
                 req.setValue(etag, forHTTPHeaderField: "If-None-Match")
             }
             let (data, response) = try await session.data(for: req)
+            guard requestedSid == self.currentSessionID else { return }
+            var responseETag: String? = nil
             if let http = response as? HTTPURLResponse {
                 if http.statusCode == 304 {
                     if !self.hasLoadedFeedOnce { self.hasLoadedFeedOnce = true }
@@ -2301,7 +2508,7 @@ final class OfficeStore: ObservableObject {
                     )
                 }
                 if let newETag = http.value(forHTTPHeaderField: "ETag"), !newETag.isEmpty {
-                    self.lastFeedETag = newETag
+                    responseETag = newETag
                 }
             }
             let decoded = try JSONDecoder().decode(FeedResponse.self, from: data)
@@ -2315,9 +2522,12 @@ final class OfficeStore: ObservableObject {
                 }
                 if !list.contains(where: { sess in sess.id == self.currentSessionID }) {
                     self.currentSessionID = "default"
-                    self.lastFeedETag = nil
+                    self.resetFeedPaginationCursors()
                     UserDefaults.standard.set("default", forKey: "ai_office_session_id")
                 }
+            }
+            if let archivedCnt = decoded.archived_sessions_count, self.archivedSessionsCount != archivedCnt {
+                self.archivedSessionsCount = archivedCnt
             }
             if let deletedList = decoded.deleted_artifacts {
                 let nextDeleted = Set(deletedList)
@@ -2329,15 +2539,76 @@ final class OfficeStore: ObservableObject {
             if self.onlineAgentIDs != nextOnline {
                 self.onlineAgentIDs = nextOnline
             }
-            let nextItems = decoded.items ?? []
-            self.deliverReplyNotifications(for: nextItems)
-            if self.items != nextItems {
-                self.rebuildArtifactCaches(for: nextItems)
-                self.items = nextItems
+
+            if let clearedSeq = decoded.cleared_before_seq, clearedSeq > self.feedLastClearedBeforeSeq {
+                self.feedLastClearedBeforeSeq = clearedSeq
+                if decoded.delta == true {
+                    self.resetFeedPaginationCursors()
+                    self.feedLastClearedBeforeSeq = clearedSeq
+                    self.hasLoadedFeedOnce = false
+                    self.rebuildArtifactCaches(for: [])
+                    self.items = []
+                    await self.refreshFeed()
+                    return
+                }
             }
+
+            let prevNewestSeq = self.feedNewestSeq
+            let incomingItems = decoded.items ?? []
+            if decoded.delta == true {
+                if !incomingItems.isEmpty {
+                    self.deliverReplyNotifications(for: incomingItems)
+                    var mergedByID: [String: ChatItem] = [:]
+                    mergedByID.reserveCapacity(self.items.count + incomingItems.count)
+                    for existing in self.items { mergedByID[existing.id] = existing }
+                    var changedIDs = Set<String>()
+                    for inc in incomingItems {
+                        mergedByID[inc.id] = inc
+                        changedIDs.insert(inc.id)
+                    }
+                    let merged = mergedByID.values.sorted { a, b in
+                        let sa = a.seq ?? 0
+                        let sb = b.seq ?? 0
+                        if sa != sb { return sa < sb }
+                        return a.id < b.id
+                    }
+                    if self.items != merged {
+                        self.rebuildArtifactCaches(for: merged, changedItemIDs: changedIDs)
+                        self.items = merged
+                    }
+                }
+                if let srvNewest = decoded.newest_seq {
+                    self.feedNewestSeq = max(self.feedNewestSeq ?? 0, srvNewest)
+                } else if let maxIncoming = incomingItems.compactMap({ max($0.seq ?? 0, $0.display_seq ?? 0) }).max(), maxIncoming > 0 {
+                    self.feedNewestSeq = max(self.feedNewestSeq ?? 0, maxIncoming)
+                }
+                if self.feedOldestSeq == nil {
+                    self.feedOldestSeq = decoded.oldest_seq ?? self.items.first?.seq
+                }
+            } else {
+                self.deliverReplyNotifications(for: incomingItems)
+                self.feedHasMoreOnServer = decoded.has_more ?? false
+                self.feedOldestSeq = decoded.oldest_seq ?? incomingItems.first?.seq
+                self.feedNewestSeq = decoded.newest_seq ?? incomingItems.compactMap({ max($0.seq ?? 0, $0.display_seq ?? 0) }).max()
+                if self.items != incomingItems {
+                    self.rebuildArtifactCaches(for: incomingItems)
+                    self.items = incomingItems
+                }
+            }
+
+            if self.feedNewestSeq != prevNewestSeq || (!useDelta && self.feedNewestSeq != nil) {
+                self.lastFeedETag = nil
+            } else if let responseETag {
+                self.lastFeedETag = responseETag
+            }
+
             if !self.hasLoadedFeedOnce {
                 self.hasLoadedFeedOnce = true
             }
+            if !self.items.isEmpty {
+                self.saveFeedSnapshot(for: requestedSid)
+            }
+
             let nextMeetings = decoded.active_meetings ?? []
             if self.activeMeetings != nextMeetings {
                 self.activeMeetings = nextMeetings
@@ -2360,6 +2631,48 @@ final class OfficeStore: ObservableObject {
             }
         } catch {
             self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func loadOlderMessages() async {
+        guard !apiKey.isEmpty, !isLoadingOlderMessages, feedHasMoreOnServer else { return }
+        guard let oldest = feedOldestSeq, oldest > 0 else {
+            feedHasMoreOnServer = false
+            return
+        }
+        let requestedSid = currentSessionID
+        isLoadingOlderMessages = true
+        defer { isLoadingOlderMessages = false }
+        do {
+            let encodedSid = requestedSid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
+            let req = try makeRequest(
+                path: "/api/chat/feed?session_id=\(encodedSid)&limit=\(Self.feedPageSize)&before_seq=\(oldest)&compact_html=1"
+            )
+            let data = try await performData(req)
+            guard requestedSid == self.currentSessionID else { return }
+            let decoded = try JSONDecoder().decode(FeedResponse.self, from: data)
+            let olderItems = decoded.items ?? []
+            self.feedHasMoreOnServer = decoded.has_more ?? false
+            if !olderItems.isEmpty {
+                var mergedByID: [String: ChatItem] = [:]
+                mergedByID.reserveCapacity(self.items.count + olderItems.count)
+                for old in olderItems { mergedByID[old.id] = old }
+                for existing in self.items { mergedByID[existing.id] = existing }
+                let merged = mergedByID.values.sorted { a, b in
+                    let sa = a.seq ?? 0
+                    let sb = b.seq ?? 0
+                    if sa != sb { return sa < sb }
+                    return a.id < b.id
+                }
+                let changedIDs = Set(olderItems.map { $0.id })
+                self.feedOldestSeq = decoded.oldest_seq ?? merged.first?.seq
+                if self.items != merged {
+                    self.rebuildArtifactCaches(for: merged, changedItemIDs: changedIDs)
+                    self.items = merged
+                }
+            }
+        } catch {
+            self.errorMessage = "이전 대화 불러오기 실패: \(error.localizedDescription)"
         }
     }
 
@@ -2473,6 +2786,10 @@ final class OfficeStore: ObservableObject {
             let encodedSid = currentSessionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
             let req = try makeRequest(path: "/api/chat/clear?session_id=\(encodedSid)", method: "POST")
             _ = try await performData(req)
+            resetFeedPaginationCursors()
+            hasLoadedFeedOnce = false
+            rebuildArtifactCaches(for: [])
+            items = []
             showBanner("화면을 비웠습니다. (원본 기록은 서버에 보존됩니다)")
             await refreshFeed()
         } catch {
@@ -5355,7 +5672,26 @@ struct WorkspacePreviewTab: View {
     @ViewBuilder
     private func artifactBody(for art: WorkspaceArtifact) -> some View {
         if let inline = art.inlineContent {
-            if art.isVisualWeb {
+            if let hid = store.offloadedHTMLArtifactID(in: inline) {
+                if let loadedHTML = store.loadedHTMLArtifacts[hid] {
+                    HTMLPreviewWebView(
+                        renderKey: "\(art.id)-\(hid)",
+                        htmlString: ArtifactExtractor.wrapHTML(for: art, rawText: loadedHTML),
+                        pdfData: nil
+                    )
+                } else {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("시각화 원본 불러오는 중…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task(id: hid) {
+                        await store.loadOffloadedHTMLArtifactIfNeeded(hid)
+                    }
+                }
+            } else if art.isVisualWeb {
                 HTMLPreviewWebView(
                     renderKey: art.id,
                     htmlString: ArtifactExtractor.wrapHTML(for: art, rawText: inline),

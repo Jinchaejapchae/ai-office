@@ -778,23 +778,50 @@ struct FeedScrollSectionView: View {
                         ZStack(alignment: .bottomTrailing) {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    if hiddenOlderCount > 0 {
+                                    if hiddenOlderCount > 0 || store.feedHasMoreOnServer {
                                         HStack {
                                             Spacer()
                                             Button {
-                                                visibleWindowCount += 60
+                                                if hiddenOlderCount > 0 {
+                                                    visibleWindowCount += 60
+                                                } else if store.feedHasMoreOnServer && !store.isLoadingOlderMessages {
+                                                    visibleWindowCount += 60
+                                                    Task { await store.loadOlderMessages() }
+                                                }
                                             } label: {
-                                                Label(
-                                                    "이전 대화 \(min(60, hiddenOlderCount))개 더 보기 (남은 \(hiddenOlderCount)개)",
-                                                    systemImage: "arrow.up.circle"
-                                                )
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .padding(.horizontal, 12)
-                                                .padding(.vertical, 6)
-                                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                                if store.isLoadingOlderMessages {
+                                                    HStack(spacing: 6) {
+                                                        ProgressView()
+                                                            .controlSize(.small)
+                                                        Text("이전 대화 불러오는 중…")
+                                                    }
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .padding(.horizontal, 12)
+                                                    .padding(.vertical, 6)
+                                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                                } else if hiddenOlderCount > 0 {
+                                                    Label(
+                                                        "이전 대화 \(min(60, hiddenOlderCount))개 더 보기 (남은 \(hiddenOlderCount)개)",
+                                                        systemImage: "arrow.up.circle"
+                                                    )
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .padding(.horizontal, 12)
+                                                    .padding(.vertical, 6)
+                                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                                } else {
+                                                    Label(
+                                                        "이전 대화 60개 더 불러오기",
+                                                        systemImage: "arrow.up.circle"
+                                                    )
+                                                    .font(.system(size: 12, weight: .semibold))
+                                                    .padding(.horizontal, 12)
+                                                    .padding(.vertical, 6)
+                                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                                }
                                             }
                                             .buttonStyle(.plain)
                                             .foregroundStyle(.secondary)
+                                            .disabled(store.isLoadingOlderMessages)
                                             Spacer()
                                         }
                                         .padding(.bottom, 6)
