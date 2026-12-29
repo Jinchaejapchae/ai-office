@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC_DIR="$SCRIPT_DIR/Sources"
 APP_DIR="${AI_OFFICE_APP_DIR:-$HOME/Applications/AI 비서실.app}"
-APP_VERSION="${AI_OFFICE_APP_VERSION:-2.0}"
+APP_VERSION="${AI_OFFICE_APP_VERSION:-$(date +%Y.%m.%d-%H%M)}"
 # 실행 파일 이름은 영문으로 둔다. 한글 이름이면 codesign이 비정상 종료해 서명이 깨진 앱이 만들어진다.
 EXEC_NAME="AIOffice"
 BIN_OUT="$APP_DIR/Contents/MacOS/$EXEC_NAME"

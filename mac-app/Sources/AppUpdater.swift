@@ -76,12 +76,31 @@ extension OfficeStore {
         )
     }
 
+    static func versionSegments(_ raw: String) -> [Int] {
+        raw.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+    }
+
+    static func isVersion(_ candidate: String, newerThan current: String) -> Bool {
+        let a = versionSegments(candidate)
+        let b = versionSegments(current)
+        guard !a.isEmpty, !b.isEmpty else {
+            return candidate != current && candidate > current
+        }
+        let n = max(a.count, b.count)
+        for i in 0..<n {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            if av != bv { return av > bv }
+        }
+        return false
+    }
+
     var shouldShowUpdateBanner: Bool {
         guard let info = availableUpdate,
               info.available,
               let ver = info.version,
               !ver.isEmpty,
-              ver != currentAppVersion,
+              Self.isVersion(ver, newerThan: currentAppVersion),
               ver != dismissedUpdateVersion,
               ver != blockedUpdateVersion else {
             return false
@@ -354,7 +373,7 @@ extension OfficeStore {
                 return
             }
             let info = try JSONDecoder().decode(MacReleaseInfo.self, from: data)
-            if info.available, let ver = info.version, !ver.isEmpty, ver != currentAppVersion {
+            if info.available, let ver = info.version, !ver.isEmpty, Self.isVersion(ver, newerThan: currentAppVersion) {
                 if !blockedUpdateVersion.isEmpty && ver != blockedUpdateVersion {
                     // A newer version beyond the previously rolled-back one is available.
                     blockedUpdateVersion = ""
@@ -374,7 +393,11 @@ extension OfficeStore {
             } else {
                 availableUpdate = nil
                 if manual {
-                    showBanner("이미 최신 버전(v\(currentAppVersion))을 사용 중입니다.")
+                    if let ver = info.version, !ver.isEmpty, ver != currentAppVersion {
+                        showBanner("현재 설치된 버전(v\(currentAppVersion))이 서버 배포본(v\(ver))보다 최신입니다. 다른 맥에 배포하려면 설정에서 '빌드 · 배포'를 눌러주세요.")
+                    } else {
+                        showBanner("이미 최신 버전(v\(currentAppVersion))을 사용 중입니다.")
+                    }
                 }
             }
         } catch {
@@ -390,6 +413,7 @@ extension OfficeStore {
               let info = availableUpdate,
               info.available,
               let targetVer = info.version,
+              Self.isVersion(targetVer, newerThan: currentAppVersion),
               let expectedSHA = info.sha256?.lowercased(),
               !expectedSHA.isEmpty else {
             return
