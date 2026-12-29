@@ -391,6 +391,23 @@ def _run_agent_isolated(agent: str, bin_path: str, prompt: str, workdir: Path, t
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
+AUTH_ERROR_RE = re.compile(
+    r"(authentication\s+(?:failed|timed\s+out|required)|"
+    r"not\s+logged\s+in(?:to)?|please\s+visit\s+the\s+url\s+to\s+log\s+in|"
+    r"invalid_grant|token\s+expired|login\s+required|unauthorized)",
+    re.IGNORECASE,
+)
+
+
+def is_auth_error(stderr: str, stdout: str = "") -> bool:
+    """Return True when CLI output indicates an expired/missing OAuth login or auth timeout."""
+    return bool(AUTH_ERROR_RE.search(f"{stderr or ''}\n{stdout or ''}"))
+
+
+def _cli_name_for_agent(agent: str) -> str:
+    return "agy" if agent == "antigravity" else "claude"
+
+
 def execute_workspace_task(
     *,
     agent: str,
@@ -403,6 +420,8 @@ def execute_workspace_task(
     isolated: bool = False,
     attachments_dir: str = "",
     videos: list[str] | None = None,
+    fallback_agent: str | None = None,
+    fallback_bin_path: str | None = None,
 ) -> tuple[str, list[Path]]:
     """Run a user-approved task in an isolated workspace and return (summary_reply, output_files)."""
     if isolated and not task_sandbox.available():
@@ -445,8 +464,30 @@ def execute_workspace_task(
     if isolated:
         _drop_old_results(workdir.parent)
     runner = run_fn or (_run_agent_isolated if isolated else _run_agent_in_workspace)
+    active_agent = agent
+    tried_fallback = False
+    fallback_note = ""
     try:
         rc, stdout, stderr = runner(agent, bin_path, prompt, workdir, timeout)
+        if (
+            rc != 0
+            and not (stdout or "").strip()
+            and is_auth_error(stderr, stdout)
+            and fallback_agent
+            and fallback_bin_path
+            and fallback_agent != agent
+        ):
+            tried_fallback = True
+            active_agent = fallback_agent
+            if isolated:
+                task_sandbox._closed_mark(workdir).unlink(missing_ok=True)
+            rc, stdout, stderr = runner(fallback_agent, fallback_bin_path, prompt, workdir, timeout)
+            primary_cli = _cli_name_for_agent(agent)
+            fb_cli = _cli_name_for_agent(fallback_agent)
+            fallback_note = (
+                f"\n\n_(참고: `{primary_cli}` 로그인이 만료되어 `{fb_cli}`로 자동 전환해 실행했어요. "
+                f"서버 터미널에서 `{primary_cli}` 재로그인을 권장합니다.)_"
+            )
         if isolated:
             files = task_sandbox.take_files(
                 workdir, workdir.parent / f"{workdir.name}{RESULT_SUFFIX}", _may_deliver, MAX_OUTPUT_FILES, MAX_UPLOAD_BYTES
@@ -465,6 +506,21 @@ def execute_workspace_task(
     desktop_dir = _mirror_to_desktop_if_macos(files, task_id)
     text = (stdout or "").strip()
     if rc != 0 and not text and not files:
+        if is_auth_error(stderr, stdout):
+            if tried_fallback:
+                primary_cli = _cli_name_for_agent(agent)
+                fb_cli = _cli_name_for_agent(active_agent)
+                return (
+                    f"로컬 작업을 실행하려면 서버의 `{primary_cli}` 또는 `{fb_cli}` 로그인이 필요합니다"
+                    f"(세션 만료 또는 인증 시간 초과). 서버 터미널에서 `{primary_cli}`를 실행해 다시 로그인한 뒤 시도해 주세요.",
+                    [],
+                )
+            cli_name = _cli_name_for_agent(active_agent)
+            return (
+                f"로컬 작업을 실행하려면 서버의 `{cli_name}` 로그인이 필요합니다"
+                f"(세션 만료 또는 인증 시간 초과). 서버 터미널에서 `{cli_name}`를 실행해 다시 로그인한 뒤 시도해 주세요.",
+                [],
+            )
         err_line = (stderr or "").strip().splitlines()[-1:] or ["알 수 없는 오류"]
         return f"로컬 작업을 실행했지만 오류가 발생했어요: `{err_line[0][:180]}`", []
 
@@ -477,6 +533,8 @@ def execute_workspace_task(
         if desktop_dir is not None:
             note += f"\n💻 맥북 바탕화면 저장 위치: `{desktop_dir}`"
         text = text + note
+    if fallback_note:
+        text = text + fallback_note
     return text, files
 
 
@@ -523,6 +581,8 @@ def maybe_handle_local_task(
     pending_file: Path = PENDING_LOCAL_FILE,
     work_root: Path = DEFAULT_WORK_ROOT,
     run_fn=None,
+    fallback_agent: str | None = None,
+    fallback_bin_path: str | None = None,
 ) -> tuple[str, list[Path]] | None:
     """Intercept user-requested local/media tasks or pending approvals.
 
@@ -536,11 +596,24 @@ def maybe_handle_local_task(
     # file can hide instructions. So a guest's task runs its commands where no key is visible.
     # A person who runs the poller on their own computer for their own room is not affected.
     isolated = os.environ.get(SHARED_SERVER_ENV) == "1" and room.strip().lower() not in OWNER_ROOMS
-    task_options: dict[str, Any] = {"work_root": work_root, "run_fn": run_fn}
+    task_options: dict[str, Any] = {
+        "work_root": work_root,
+        "run_fn": run_fn,
+        "fallback_agent": fallback_agent,
+        "fallback_bin_path": fallback_bin_path,
+    }
     if isolated:
         task_options.update(isolated=True, attachments_dir=str(item.get("session_attachments_dir") or ""))
     pkey = _pending_key(item, agent)
     pending = get_pending_task(pkey, pending_file=pending_file)
+
+    effective_agent = agent
+    effective_bin = bin_path
+    if not effective_bin and fallback_agent and fallback_bin_path:
+        effective_agent = fallback_agent
+        effective_bin = fallback_bin_path
+        task_options["fallback_agent"] = None
+        task_options["fallback_bin_path"] = None
 
     # 1. Handle reply to a pending approval
     if pending:
@@ -561,11 +634,11 @@ def maybe_handle_local_task(
             if problem := _youtube_problem(videos):
                 return problem, []  # still waiting, so "승인" works once the Mac is on
             pop_pending_task(pkey, pending_file=pending_file)
-            if not bin_path:
+            if not effective_bin:
                 return f"현재 서버/기기에 `{agent}` 실행 CLI가 감지되지 않아 로컬 작업을 실행할 수 없어요.", []
             return execute_workspace_task(
-                agent=agent,
-                bin_path=bin_path,
+                agent=effective_agent,
+                bin_path=effective_bin,
                 room=room,
                 request_text=request_text,
                 videos=videos,
@@ -578,7 +651,7 @@ def maybe_handle_local_task(
     if not is_local_task_request(joined):
         return None
 
-    if not bin_path:
+    if not effective_bin:
         return f"현재 서버/기기에 `{agent}` 실행 CLI가 설치되지 않아 로컬 작업을 실행할 수 없어요.", []
 
     videos = _videos_for_mac(joined)
@@ -587,8 +660,8 @@ def maybe_handle_local_task(
 
     if policy == "allow":
         return execute_workspace_task(
-            agent=agent,
-            bin_path=bin_path,
+            agent=effective_agent,
+            bin_path=effective_bin,
             room=room,
             request_text=joined,
             videos=videos,

@@ -380,23 +380,37 @@ def test_gemini_key_reads_env_and_file_without_macos_keychain(monkeypatch, tmp_p
     assert "AIzaFakeEnvKey99999" not in found["gemini_api"]
 
 
-def test_gemini_prefers_direct_api_when_key_is_configured(monkeypatch, tmp_path):
+def test_gemini_prefers_cli_by_default_and_supports_api_fallback_or_opt_in(monkeypatch, tmp_path):
     key_file = tmp_path / "gemini_api_key"
     key_file.write_text("AIzaFakeKeyOnly\n", encoding="utf-8")
     monkeypatch.setenv("AI_OFFICE_GEMINI_KEY_FILE", str(key_file))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("AI_OFFICE_PREFER_API", raising=False)
 
-    assert responder.order_for("gemini") == ["gemini_api", "gemini"]
+    # Default: free/subscription OAuth CLI first so billed API keys are not drained unexpectedly
+    assert responder.order_for("gemini") == ["gemini", "gemini_api"]
 
     called = []
     monkeypatch.setattr(responder, "_call_gemini", lambda prompt: called.append("cli") or "from-cli")
     monkeypatch.setattr(responder, "_call_gemini_api", lambda system, user: called.append("api") or "from-api")
     backend, text = responder.generate_reply({"source": "gemini", "message": "안녕"})
+    assert backend == "gemini"
+    assert text == "from-cli"
+    assert called == ["cli"]
+
+    # When CLI is unavailable/returns None, falls back cleanly to gemini_api
+    called.clear()
+    monkeypatch.setattr(responder, "_call_gemini", lambda prompt: called.append("cli") or None)
+    backend, text = responder.generate_reply({"source": "gemini", "message": "안녕"})
     assert backend == "gemini_api"
     assert text == "from-api"
-    assert called == ["api"]
+    assert called == ["cli", "api"]
 
-    # Without any key, order remains CLI-first for backward compatibility
+    # Explicit opt-in AI_OFFICE_PREFER_API=1 puts direct API first
+    monkeypatch.setenv("AI_OFFICE_PREFER_API", "1")
+    assert responder.order_for("gemini") == ["gemini_api", "gemini"]
+
+    # Without any key, order remains CLI-first even with AI_OFFICE_PREFER_API=1
     key_file.unlink()
     monkeypatch.setattr(responder.shutil, "which", lambda _name: None)
     assert responder.order_for("gemini") == ["gemini", "gemini_api"]
@@ -788,11 +802,18 @@ def test_in_process_auto_reply_and_skip_claim_when_mentioned(monkeypatch, tmp_pa
 def test_auto_muse_fast_backend_and_room_addressing(monkeypatch):
     assert "muse" in responder.PERSONAS
     monkeypatch.delenv("AI_OFFICE_MUSE_BACKEND", raising=False)
+    monkeypatch.delenv("AI_OFFICE_PREFER_API", raising=False)
     monkeypatch.setattr(responder, "_gemini_key", lambda: "fake-gemini-key")
     monkeypatch.setattr(responder, "_openai_key", lambda: None)
 
+    # Default prefers free/subscription CLIs before billed API keys
     order = responder.order_for("muse")
-    assert order[0] == "gemini_api"
+    assert order[:3] == ["gemini", "agy", "claude"]
+    assert order.index("gemini_api") > order.index("claude")
+
+    # Explicit opt-in AI_OFFICE_PREFER_API=1 prioritizes gemini_api
+    monkeypatch.setenv("AI_OFFICE_PREFER_API", "1")
+    assert responder.order_for("muse")[0] == "gemini_api"
 
     seen = []
 
@@ -1054,16 +1075,18 @@ def test_auto_responder_passes_session_attachments_to_claude_and_gemini_vision(t
     assert any("inline_data" in p and p["inline_data"]["mime_type"] == "image/jpeg" for p in parts)
 
 
-def test_gemini_helium_primary_with_429_fallback_and_agy_neon_routing(monkeypatch):
+def test_gemini_api_low_cost_default_429_fallback_and_agy_neon_routing(monkeypatch):
     import urllib.error
 
-    assert responder.GEMINI_MODEL == "gemini-helium"
+    # Direct API defaults to low-cost flash-lite so spend caps aren't burned; agy CLI stays on neon/helium subscription
+    assert responder.GEMINI_MODEL == "gemini-3.5-flash-lite"
     assert responder.GEMINI_FALLBACK_MODEL == "gemini-3.5-flash-lite"
     assert responder.AGY_MODEL == "gemini-4-neon"
     assert responder.AGY_FAST_MODEL == "gemini-helium"
 
-    # 1. Gemini API tries gemini-helium first; on HTTP 429 free-tier limit, seamlessly falls back to 3.5-flash-lite
+    # 1. If Gemini API model is overridden to gemini-helium, HTTP 429 still seamlessly falls back to 3.5-flash-lite
     seen_urls = []
+    monkeypatch.setattr(responder, "GEMINI_MODEL", "gemini-helium")
     monkeypatch.setattr(responder, "_gemini_key", lambda: "FAKE_FREE_KEY")
 
     def fake_http(url, payload=None, timeout=60, headers=None):
@@ -1102,10 +1125,27 @@ def test_gemini_helium_primary_with_429_fallback_and_agy_neon_routing(monkeypatc
     assert responder._call_agy("retry test", fast=False) == "기본 폴백 성공"
     assert len(attempts) == 2 and "--model" in attempts[0] and "--model" not in attempts[1]
 
-    # Antigravity default fallback prefers Gemini (gemini_api/gemini) over Claude
-    monkeypatch.delenv("AI_OFFICE_BACKEND_ORDER", raising=False)
+    # Antigravity default fallback prefers subscription/free CLIs (agy -> gemini -> claude) before billed gemini_api
+    monkeypatch.delenv("AI_OFFICE_RESPONDER_ORDER", raising=False)
     ag_order = responder.order_for("antigravity")
     assert ag_order[0] == "agy"
-    assert ag_order.index("gemini_api") < ag_order.index("claude")
     assert ag_order.index("gemini") < ag_order.index("claude")
+    assert ag_order.index("claude") < ag_order.index("gemini_api")
+
+
+def test_dynamic_owner_nickname_overrides_prompt_and_history():
+    # Google ID default or custom nickname always replaces lee님 and overrides prior nicknames
+    p1 = responder.system_prompt("claude", must_answer=True, room="lee", owner_name="alice.dev")
+    assert "alice.dev님" in p1
+    assert "lee님" not in p1
+    assert "반드시 'alice.dev님'으로 불러라" in p1
+
+    # Nickname ending with 님 should not duplicate 님
+    p2 = responder.system_prompt("muse", must_answer=True, room="lee", owner_name="캡틴님")
+    assert "캡틴님" in p2 and "캡틴님님" not in p2
+
+    # User prompt includes dynamic nickname header for resumed sessions
+    u = responder.build_user_prompt({"owner_name": "루나", "room": "lee", "message": "안녕"})
+    assert "[현재 사용자 호칭: 루나님" in u
+
 

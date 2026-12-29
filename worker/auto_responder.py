@@ -47,7 +47,7 @@ import claude_perms  # noqa: E402
 import cli_run  # noqa: E402
 import doc_extract  # noqa: E402
 
-DEFAULT_ORDER = ("agy", "gemini_api", "gemini", "claude", "mlx", "ollama")
+DEFAULT_ORDER = ("agy", "gemini", "claude", "gemini_api", "mlx", "ollama")
 EXTRA_BIN_DIRS = (
     "/opt/homebrew/bin",
     "/usr/local/bin",
@@ -80,7 +80,7 @@ PERSONAS = {
     "bird": "버드(추가 비서). 맡은 일은 트렌드·뉴스 요약과 대안 탐색",
 }
 EXTRA_AGENT_IDS = ("gpt", "pickle", "rok", "click", "butjjang", "bird")
-GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-helium")
+GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.environ.get("AI_OFFICE_GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon")
 AGY_FAST_MODEL = os.environ.get("AI_OFFICE_AGY_FAST_MODEL", "gemini-helium")
@@ -880,20 +880,27 @@ def get_backend_order() -> list[str]:
     return [b.strip().lower() for b in raw.split(",") if b.strip()]
 
 
+def _prefer_api() -> bool:
+    return os.environ.get("AI_OFFICE_PREFER_API", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def order_for(source: str) -> list[str]:
     if source == "muse":
         pref = os.environ.get("AI_OFFICE_MUSE_BACKEND", "").strip().lower()
         if pref:
             return [b.strip() for b in pref.split(",") if b.strip()]
-        if _gemini_key():
-            return ["gemini_api", "openai_api", "agy", "claude"]
-        if _openai_key():
-            return ["openai_api", "agy", "claude", "gemini"]
-        return ["agy", "claude", "gemini"]
+        if _prefer_api():
+            if _gemini_key():
+                return ["gemini_api", "openai_api", "gemini", "agy", "claude"]
+            if _openai_key():
+                return ["openai_api", "gemini", "agy", "claude"]
+        return ["gemini", "agy", "claude", "gemini_api", "openai_api"]
     if source == "claude":
         return ["claude"]
     if source == "gemini":
-        return ["gemini_api", "gemini"] if _gemini_key() else ["gemini", "gemini_api"]
+        if _prefer_api() and _gemini_key():
+            return ["gemini_api", "gemini"]
+        return ["gemini", "gemini_api"]
     if source == "gpt":
         pref = os.environ.get("AI_OFFICE_GPT_AUTH", "").strip().lower()
         if not pref:
@@ -1088,10 +1095,14 @@ def generate_reply_with_files(
         runner = _load_local_task_runner()
         if runner is not None:
             bin_name = "agy" if source == "antigravity" else "claude"
+            fb_agent = "claude" if source == "antigravity" else "antigravity"
+            fb_bin = _find_binary("claude" if fb_agent == "claude" else "agy")
             handled = runner.maybe_handle_local_task(
                 agent=source,
                 bin_path=_find_binary(bin_name),
                 item=item,
+                fallback_agent=fb_agent if fb_bin else None,
+                fallback_bin_path=fb_bin,
             )
             if handled is not None:
                 text, files = handled
@@ -1100,7 +1111,7 @@ def generate_reply_with_files(
     if order is None and source in ("gemini", "antigravity", "claude"):
         extracted = doc_extract.maybe_handle_doc_extract(item, api_key_provider=_gemini_key)
         if extracted:
-            return ("doc_extract", _clean_reply(extracted), [])
+            return ("doc_extract", extracted, [])  # already fits; the chat limit would cut its page in half
 
     must_answer = bool(item.get("must_answer"))
     system = system_prompt(

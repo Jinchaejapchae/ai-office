@@ -24,11 +24,12 @@ from typing import Any, Callable
 
 import attachment_text
 
-GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-helium")
+GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.environ.get("AI_OFFICE_GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 
 MAX_SOURCE_FOR_MODEL = 24_000
 MAX_SOURCE_IN_VIEWER = 14_000
+MAX_REPLY = 47_000  # the relay refuses a reply over 48,000 characters
 MAX_EXTRACTIONS = 40
 
 EXTRACT_TRIGGER_RE = re.compile(
@@ -152,10 +153,12 @@ def _color_for_category(category: str) -> tuple[str, str]:
     return DEFAULT_COLOR
 
 
-def _render_highlighted_source(source_text: str, grounded: list[dict[str, Any]]) -> tuple[str, bool]:
+def _render_highlighted_source(
+    source_text: str, grounded: list[dict[str, Any]], limit: int = MAX_SOURCE_IN_VIEWER
+) -> tuple[str, bool]:
     """Render XSS-safe HTML with non-overlapping <mark> tags for verified spans."""
-    truncated = len(source_text) > MAX_SOURCE_IN_VIEWER
-    view_text = source_text[:MAX_SOURCE_IN_VIEWER]
+    truncated = len(source_text) > limit
+    view_text = source_text[:limit]
 
     spans = sorted(
         (g for g in grounded if g["verified"] and 0 <= g["start"] < g["end"] <= len(view_text)),
@@ -194,6 +197,7 @@ def build_highlight_html(
     source_text: str,
     grounded: list[dict[str, Any]],
     summary: str = "",
+    limit: int = MAX_SOURCE_IN_VIEWER,
 ) -> str:
     """Build a self-contained split-pane HTML document with clickable source-grounding highlights."""
     safe_file = html.escape(filename)
@@ -201,9 +205,9 @@ def build_highlight_html(
     verified_cnt = sum(1 for g in grounded if g["verified"])
     unverified_cnt = len(grounded) - verified_cnt
 
-    highlighted_doc, truncated = _render_highlighted_source(source_text, grounded)
+    highlighted_doc, truncated = _render_highlighted_source(source_text, grounded, limit)
     trunc_notice = (
-        '<div class="lx-trunc">※ 원문이 길어 뷰어에는 앞부분 14,000자만 표시했습니다.</div>'
+        f'<div class="lx-trunc">※ 원문이 길어 뷰어에는 앞부분 {limit:,}자만 표시했습니다.</div>'
         if truncated else ""
     )
 
@@ -402,6 +406,11 @@ def _call_gemini_structured_extract(
     return None
 
 
+def _plain(text: str) -> str:
+    """One line of chat text. The document and the model must not open a code block or tag of their own."""
+    return " ".join(text.split()).replace("`", "'").replace("|", "/").replace("<", "＜")
+
+
 def format_grounded_reply(
     filename: str,
     source_text: str,
@@ -411,20 +420,18 @@ def format_grounded_reply(
     """Render Markdown summary table + embedded HTML highlight viewer for Workspace visualization."""
     verified_cnt = sum(1 for g in grounded if g["verified"])
     lines = [
-        f"**원문 근거 추출 완료** — `{filename}` (총 {len(grounded)}건 · 원문 검증 {verified_cnt}건)",
+        f"**원문 근거 추출 완료** — `{_plain(filename)}` (총 {len(grounded)}건 · 원문 검증 {verified_cnt}건)",
     ]
     if summary:
-        lines.append(summary.strip())
+        lines.append(_plain(summary)[:1000])
     lines.append("")
     lines.append("| 분류 | 항목 | 값 | 원문 근거 |")
     lines.append("|---|---|---|---|")
     for g in grounded[:25]:
-        cat = g["category"].replace("|", "/")
-        lbl = g["label"].replace("|", "/")
-        val = g["value"].replace("|", "/").replace("\n", " ")
+        cat, lbl, val = _plain(g["category"]), _plain(g["label"]), _plain(g["value"])
         if g["verified"]:
             loc = f"L{g['line_start']}" if g["line_start"] == g["line_end"] else f"L{g['line_start']}-{g['line_end']}"
-            q = g["quote"].replace("|", "/").replace("\n", " ")
+            q = _plain(g["quote"])
             if len(q) > 70:
                 q = q[:69] + "…"
             ev = f"`{loc}` \"{q}\""
@@ -433,12 +440,16 @@ def format_grounded_reply(
         lines.append(f"| {cat} | {lbl} | {val} | {ev} |")
 
     stem = re.sub(r"[^0-9A-Za-z가-힣_-]+", "_", Path(filename).stem).strip("_")[:32] or "문서"
-    viewer_html = build_highlight_html(filename, source_text, grounded, summary=summary)
-    lines.append("")
-    lines.append(f"```html:근거추출_{stem}.html")
-    lines.append(viewer_html)
-    lines.append("```")
-    return "\n".join(lines)
+    table = "\n".join(lines)
+    # A viewer cut in the middle loses its script, so show less of the source until the whole page fits.
+    for limit in (MAX_SOURCE_IN_VIEWER, 9_000, 5_000, 2_000):
+        viewer_html = build_highlight_html(filename, source_text, grounded, summary=summary, limit=limit)
+        # 원문에 ``` 가 있으면(마크다운 문서 등) 아래 코드 블록이 중간에 끝나 화면이 깨진다
+        viewer_html = viewer_html.replace("`", "&#96;")
+        reply = f"{table}\n\n```html:근거추출_{stem}.html\n{viewer_html}\n```"
+        if len(reply) <= MAX_REPLY:
+            return reply
+    return table[:MAX_REPLY]
 
 
 def _select_target_document(item: dict[str, Any]) -> dict[str, Any] | None:

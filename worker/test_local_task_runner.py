@@ -57,7 +57,7 @@ def test_local_task_off_approve_and_allow_flows(tmp_path):
     res_off = runner.maybe_handle_local_task(
         agent="antigravity",
         bin_path="/usr/bin/agy",
-        item={"room": "guest-room", "session_id": "s1", "local_exec": "off", "answer_to": [req_text]},
+        item={"room": "guestroom", "session_id": "s1", "local_exec": "off", "answer_to": [req_text]},
         pending_file=pending_file,
         work_root=work_root,
         run_fn=fake_run,
@@ -75,7 +75,7 @@ def test_local_task_off_approve_and_allow_flows(tmp_path):
     res_plan = runner.maybe_handle_local_task(
         agent="antigravity",
         bin_path="/usr/bin/agy",
-        item={"room": "guest-room", "session_id": "s1", "local_exec": "approve", "answer_to": [req_text], "is_owner_direct": True},
+        item={"room": "guestroom", "session_id": "s1", "local_exec": "approve", "answer_to": [req_text], "is_owner_direct": True},
         pending_file=pending_file,
         work_root=work_root,
         run_fn=fake_run,
@@ -90,7 +90,7 @@ def test_local_task_off_approve_and_allow_flows(tmp_path):
     res_non_owner = runner.maybe_handle_local_task(
         agent="antigravity",
         bin_path="/usr/bin/agy",
-        item={"room": "guest-room", "session_id": "s1", "local_exec": "approve", "answer_to": ["@Antigravity 승인"], "is_owner_direct": False, "answer_senders": ["muse"]},
+        item={"room": "guestroom", "session_id": "s1", "local_exec": "approve", "answer_to": ["@Antigravity 승인"], "is_owner_direct": False, "answer_senders": ["muse"]},
         pending_file=pending_file,
         work_root=work_root,
         run_fn=fake_run,
@@ -102,7 +102,7 @@ def test_local_task_off_approve_and_allow_flows(tmp_path):
     res_exec = runner.maybe_handle_local_task(
         agent="antigravity",
         bin_path="/usr/bin/agy",
-        item={"room": "guest-room", "session_id": "s1", "local_exec": "approve", "answer_to": ["@Antigravity 권한 줄게"], "is_owner_direct": True, "answer_senders": ["web"]},
+        item={"room": "guestroom", "session_id": "s1", "local_exec": "approve", "answer_to": ["@Antigravity 권한 줄게"], "is_owner_direct": True, "answer_senders": ["web"]},
         pending_file=pending_file,
         work_root=work_root,
         run_fn=fake_run,
@@ -142,7 +142,7 @@ def test_poller_uploads_output_files_and_attaches_to_reply(monkeypatch, tmp_path
             {
                 "id": "it1",
                 "source": "antigravity",
-                "room": "guest-room",
+                "room": "guestroom",
                 "local_exec": "allow",
                 "message": "대표님 지시: @안티그래비티 링크 영상 받아서 편집해서 새 파일 만들어줘",
                 "mentioned": ["antigravity"],
@@ -172,7 +172,7 @@ def test_poller_uploads_output_files_and_attaches_to_reply(monkeypatch, tmp_path
         state_file=tmp_path / "replied.json",
     )
     assert res["items"] == [{"id": "it1", "action": "replied"}]
-    assert uploaded == [("result.mp4", "guest-room")]
+    assert uploaded == [("result.mp4", "guestroom")]
     assert posted == [("it1", "완성했어요!", ["att-999"])]
 
 
@@ -436,4 +436,101 @@ def test_capability_questions_and_muse_info_relays_do_not_trigger_approval_loop(
         work_root=work_root,
     )
     assert second == ("__PASS__", [])
+
+
+def test_local_task_auth_failure_falls_back_to_secondary_cli_and_reuses_workspace(tmp_path):
+    work_root = tmp_path / "work"
+    calls = []
+
+    def fake_run(agent, bin_path, prompt, workdir, timeout):
+        calls.append((agent, bin_path, workdir))
+        if agent == "antigravity":
+            return 1, "", "Authentication required.\nerror: authentication failed or timed out."
+        out_file = workdir / "output" / "clip.mp4"
+        out_file.write_bytes(b"FALLBACK_MP4")
+        return 0, "유튜브 영상을 편집했습니다.", ""
+
+    text, files = runner.maybe_handle_local_task(
+        agent="antigravity",
+        bin_path="/usr/bin/agy",
+        fallback_agent="claude",
+        fallback_bin_path="/usr/bin/claude",
+        item={
+            "room": "lee",
+            "session_id": "s-auth",
+            "local_exec": "allow",
+            "answer_to": ["https://youtu.be/dQw4w9WgXcQ 영상 앞 5초 잘라서 파일로 만들어줘"],
+            "is_owner_direct": True,
+        },
+        work_root=work_root,
+        run_fn=fake_run,
+    )
+    assert len(calls) == 2
+    assert calls[0][0] == "antigravity" and calls[1][0] == "claude"
+    assert calls[0][2] == calls[1][2]  # same workspace preserved
+    assert [f.name for f in files] == ["clip.mp4"]
+    assert "`agy` 로그인이 만료되어 `claude`로 자동 전환" in text
+
+
+def test_local_task_auth_failure_without_fallback_returns_clear_korean_relogin_guide(tmp_path):
+    work_root = tmp_path / "work"
+
+    def fake_run(agent, bin_path, prompt, workdir, timeout):
+        return 1, "", "error: authentication failed or timed out."
+
+    text, files = runner.maybe_handle_local_task(
+        agent="antigravity",
+        bin_path="/usr/bin/agy",
+        item={
+            "room": "lee",
+            "session_id": "s-auth-2",
+            "local_exec": "allow",
+            "answer_to": ["https://youtu.be/dQw4w9WgXcQ 영상 받아줘"],
+            "is_owner_direct": True,
+        },
+        work_root=work_root,
+        run_fn=fake_run,
+    )
+    assert files == []
+    assert "`agy` 로그인이 필요합니다" in text
+    assert "다시 로그인" in text
+    assert "authentication failed or timed out" not in text
+
+
+def test_isolated_auth_failure_clears_closed_mark_before_fallback(tmp_path, monkeypatch, shared_server):
+    monkeypatch.setattr(runner.task_sandbox, "available", lambda: True)
+    monkeypatch.setattr(runner.task_sandbox, "take_files", lambda *a: [])
+    monkeypatch.setattr(runner.task_sandbox, "remove", lambda *a: None)
+
+    seen_closed = []
+
+    def fake_run(agent, bin_path, prompt, workdir, timeout):
+        closed = runner.task_sandbox._closed_mark(workdir)
+        seen_closed.append((agent, closed.exists()))
+        if agent == "antigravity":
+            closed.touch()  # simulates task_sandbox.finish(workdir) on failed first attempt
+            return 1, "", "error: authentication failed or timed out."
+        return 0, "격리 작업 폴백 성공", ""
+
+    text, files = runner.maybe_handle_local_task(
+        agent="antigravity",
+        bin_path="/usr/bin/agy",
+        fallback_agent="claude",
+        fallback_bin_path="/usr/bin/claude",
+        item={
+            "room": "guest-room",
+            "session_id": "s-iso",
+            "local_exec": "allow",
+            "answer_to": ["https://youtu.be/dQw4w9WgXcQ 영상 잘라줘"],
+            "is_owner_direct": True,
+        },
+        work_root=tmp_path / "work",
+        run_fn=fake_run,
+    )
+    assert seen_closed == [("antigravity", False), ("claude", False)]
+    assert "격리 작업 폴백 성공" in text
+    assert "`agy` 로그인이 만료되어 `claude`로 자동 전환" in text
+    assert files == []
+
+
 
