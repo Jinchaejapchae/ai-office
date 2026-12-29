@@ -44,7 +44,7 @@ flowchart LR
 
 | 폴더 | 설명 |
 |---|---|
-| [`relay/`](relay/) | FastAPI 멀티 에이전트 릴레이 서버 (SSE, 세션, 첨부파일, 방 초대, 스킬 스토어, 일일 백업) |
+| [`relay/`](relay/) | FastAPI 멀티 에이전트 릴레이 서버 (SQLite WAL 저장소, 커서 페이지네이션·증분 델타 동기화, 대용량 HTML 지연 로딩, 30일 세션 자동 아카이브, SSE, 첨부파일, 방 초대, 스킬 스토어, 일일 백업) |
 | [`web/`](web/) | 제로 빌드 PWA 프런트엔드 (`demo.html`로 서버 없이 UI 미리보기 가능) |
 | [`worker/`](worker/) | 로컬/서버용 멀티 에이전트 폴러, 자동응답기, 첨부 파서, 격리 작업 실행기, YouTube 워커 |
 | [`mac-app/`](mac-app/) | macOS 14+ 네이티브 SwiftUI 앱 (`build_app.sh`, `publish_to_relay.sh`) |
@@ -114,7 +114,7 @@ open "$HOME/Applications/AI 비서실.app"
 ## 테스트 실행
 
 ```bash
-# 릴레이 서버 테스트 (135개, A2A 프로토콜 포함)
+# 릴레이 서버 테스트 (139개, A2A · SQLite WAL · 페이지네이션 · 지연 HTML 포함)
 pip install -r relay/requirements-dev.txt
 pytest -q relay/tests/
 

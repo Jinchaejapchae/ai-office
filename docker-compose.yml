@@ -3,6 +3,9 @@ services:
     build: ./relay
     env_file:
       - .env
+    environment:
+      - STATE_BACKEND=${STATE_BACKEND:-sqlite}
+      - STATE_PATH=${STATE_PATH:-/data/state.db}
     volumes:
       - relay_data:/data
     ports:
