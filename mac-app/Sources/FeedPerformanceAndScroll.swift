@@ -33,6 +33,14 @@ enum TableColumnAlignment {
         }
     }
 
+    var topFrameAlignment: Alignment {
+        switch self {
+        case .leading: return .topLeading
+        case .center: return .top
+        case .trailing: return .topTrailing
+        }
+    }
+
     var textAlignment: TextAlignment {
         switch self {
         case .leading: return .leading
@@ -339,64 +347,126 @@ struct MarkdownTableView: View {
     let table: CachedTableData
     @Environment(\.colorScheme) private var colorScheme
 
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+    private var colCount: Int { max(1, table.headers.count) }
+    private var needsHorizontalScroll: Bool { colCount >= 5 }
+
+    private var columnMaxChars: [Int] {
+        (0..<colCount).map { col in
+            var m = col < table.headers.count ? table.headers[col].characters.count : 0
+            for row in table.rows where col < row.count {
+                m = max(m, row[col].characters.count)
+            }
+            return max(m, 1)
+        }
+    }
+
+    private func compactMaxWidth(for col: Int, maxChars: [Int]) -> CGFloat? {
+        guard !needsHorizontalScroll, colCount >= 2, col < maxChars.count else { return nil }
+        let cLen = maxChars[col]
+        let longest = maxChars.max() ?? 1
+        // Give short label columns (e.g. "구분") a neat cap so content columns get the rest of the width.
+        if cLen <= 24 && longest >= cLen * 2 {
+            return min(200, max(96, CGFloat(cLen) * 9.5 + 24))
+        }
+        return nil
+    }
+
+    private func fixedScrollColumnWidth(for col: Int, maxChars: [Int]) -> CGFloat {
+        let cLen = col < maxChars.count ? maxChars[col] : 10
+        return min(240, max(96, CGFloat(cLen) * 8.5 + 28))
+    }
+
+    @ViewBuilder
+    private func tableCell(
+        _ content: AttributedString,
+        col: Int,
+        align: TableColumnAlignment,
+        isHeader: Bool,
+        maxChars: [Int]
+    ) -> some View {
+        let base = Text(content)
+            .font(.system(size: isHeader ? 12.5 : 13, weight: isHeader ? .bold : .regular))
+            .foregroundStyle(.primary)
+            .lineSpacing(3)
+            .lineLimit(nil)
+            .multilineTextAlignment(align.textAlignment)
+            .textSelection(.enabled)
+            .padding(.horizontal, 10)
+            .padding(.vertical, isHeader ? 8 : 7)
+
+        if needsHorizontalScroll {
+            base
+                .frame(width: fixedScrollColumnWidth(for: col, maxChars: maxChars), alignment: align.topFrameAlignment)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if let cap = compactMaxWidth(for: col, maxChars: maxChars) {
+            base
+                .frame(minWidth: 76, maxWidth: cap, alignment: align.topFrameAlignment)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            base
+                .frame(minWidth: 72, maxWidth: .infinity, alignment: align.topFrameAlignment)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var tableGrid: some View {
+        let maxChars = columnMaxChars
+        let headerBg = Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06)
+        let stripeBg = Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025)
+        let vLineColor = Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
+
+        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                ForEach(0..<colCount, id: \.self) { col in
+                    let align = col < table.alignments.count ? table.alignments[col] : .leading
+                    if col > 0 {
+                        Rectangle()
+                            .fill(vLineColor)
+                            .frame(width: 1)
+                            .gridCellUnsizedAxes(.vertical)
+                    }
+                    let headerText = col < table.headers.count ? table.headers[col] : AttributedString("")
+                    tableCell(headerText, col: col, align: align, isHeader: true, maxChars: maxChars)
+                }
+            }
+            .background(headerBg)
+
+            Divider()
+
+            ForEach(0..<table.rows.count, id: \.self) { rowIdx in
+                let row = table.rows[rowIdx]
                 GridRow {
-                    ForEach(0..<table.headers.count, id: \.self) { col in
+                    ForEach(0..<colCount, id: \.self) { col in
                         let align = col < table.alignments.count ? table.alignments[col] : .leading
-                        Text(table.headers[col])
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .multilineTextAlignment(align.textAlignment)
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .frame(minWidth: 56, maxWidth: 280, alignment: align.frameAlignment)
-                            .background(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
-                            .overlay(alignment: .leading) {
-                                if col > 0 {
-                                    Rectangle()
-                                        .fill(Color.primary.opacity(0.10))
-                                        .frame(width: 1)
-                                }
-                            }
-                    }
-                }
-                Divider()
-                ForEach(0..<table.rows.count, id: \.self) { rowIdx in
-                    let row = table.rows[rowIdx]
-                    GridRow {
-                        ForEach(0..<row.count, id: \.self) { col in
-                            let align = col < table.alignments.count ? table.alignments[col] : .leading
-                            Text(row[col])
-                                .font(.system(size: 13))
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(align.textAlignment)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .frame(minWidth: 56, maxWidth: 280, alignment: align.frameAlignment)
-                                .background(
-                                    rowIdx % 2 == 1
-                                        ? Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025)
-                                        : Color.clear
-                                )
-                                .overlay(alignment: .leading) {
-                                    if col > 0 {
-                                        Rectangle()
-                                            .fill(Color.primary.opacity(0.08))
-                                            .frame(width: 1)
-                                    }
-                                }
+                        let cellText = col < row.count ? row[col] : AttributedString("")
+                        if col > 0 {
+                            Rectangle()
+                                .fill(vLineColor)
+                                .frame(width: 1)
+                                .gridCellUnsizedAxes(.vertical)
                         }
-                    }
-                    if rowIdx + 1 < table.rows.count {
-                        Divider().opacity(0.55)
+                        tableCell(cellText, col: col, align: align, isHeader: false, maxChars: maxChars)
                     }
                 }
+                .background(rowIdx % 2 == 1 ? stripeBg : Color.clear)
+
+                if rowIdx + 1 < table.rows.count {
+                    Divider().opacity(0.55)
+                }
+            }
+        }
+        .frame(maxWidth: needsHorizontalScroll ? nil : .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        Group {
+            if needsHorizontalScroll {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    tableGrid
+                }
+            } else {
+                tableGrid
             }
         }
         .background(
