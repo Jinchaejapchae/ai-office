@@ -5190,7 +5190,8 @@ struct ContentView: View {
                 HStack(spacing: 0) {
                     SessionSidebarView()
                         .environmentObject(store)
-                        .frame(width: sessionsWidth, maxHeight: .infinity)
+                        .frame(width: sessionsWidth)
+                        .frame(maxHeight: .infinity)
                     PaneResizeHandle(width: $sessionsWidth, range: 190...320, direction: 1)
                 }
                 .transition(.move(edge: .leading).combined(with: .opacity))
@@ -5204,7 +5205,8 @@ struct ContentView: View {
                     PaneResizeHandle(width: $workspaceWidth, range: 320...720, direction: -1)
                     WorkspacePanelView()
                         .environmentObject(store)
-                        .frame(width: workspaceWidth, maxHeight: .infinity)
+                        .frame(width: workspaceWidth)
+                        .frame(maxHeight: .infinity)
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
                 .zIndex(1)
