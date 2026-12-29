@@ -1151,6 +1151,16 @@ final class OfficeStore: ObservableObject {
     @Published var isUpdatingApp: Bool = false
     @Published var updateStatusText: String = ""
     @Published var dismissedUpdateVersion: String = ""
+    @Published var rollbackBackupMeta: RollbackBackupMeta? = nil
+    @Published var showRollbackPrompt: Bool = false
+    @Published var rollbackPromptTitle: String = ""
+    @Published var rollbackPromptMessage: String = ""
+    @Published var rollbackPromptIsAutoDetected: Bool = false
+    @Published var isRollingBackApp: Bool = false
+    @Published var blockedUpdateVersion: String = UserDefaults.standard.string(forKey: "ai_office_blocked_update_version") ?? ""
+    var postUpdateHealthTask: Task<Void, Never>? = nil
+    var postUpdateFailureCount: Int = 0
+    var hasMarkedCurrentVersionHealthy: Bool = false
     @Published var isAdminAccount: Bool = false
     @Published var invitedRooms: [AdminRoomItem] = []
     @Published var inviteEmailDraft: String = ""
@@ -2209,6 +2219,7 @@ final class OfficeStore: ObservableObject {
     }
 
     func startPolling() {
+        beginPostUpdateHealthGuard()
         pollTask?.cancel()
         sseTask?.cancel()
         updateCheckTask?.cancel()
@@ -2491,6 +2502,7 @@ final class OfficeStore: ObservableObject {
                 if http.statusCode == 304 {
                     if !self.hasLoadedFeedOnce { self.hasLoadedFeedOnce = true }
                     if self.errorMessage != nil { self.errorMessage = nil }
+                    self.reportFeedHealthSuccess()
                     return
                 }
                 if http.statusCode == 401 {
@@ -2624,6 +2636,7 @@ final class OfficeStore: ObservableObject {
             if self.errorMessage != nil {
                 self.errorMessage = nil
             }
+            self.reportFeedHealthSuccess()
 
             let unacked = self.items.filter { ($0.acked != true) && $0.status == "done" }.map { $0.id }
             if !unacked.isEmpty {
@@ -2632,6 +2645,7 @@ final class OfficeStore: ObservableObject {
             }
         } catch {
             self.errorMessage = error.localizedDescription
+            self.reportFeedHealthFailure(error.localizedDescription)
         }
     }
 
@@ -4809,12 +4823,24 @@ struct SettingsPopoverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                if store.canRollbackToPreviousVersion, let meta = store.rollbackBackupMeta {
+                    Button {
+                        dismiss()
+                        store.requestManualRollback()
+                    } label: {
+                        Label("이전 버전(v\(meta.previous_version)) 롤백", systemImage: "arrow.uturn.backward.circle")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isUpdatingApp || store.isRollingBackApp)
+                    .help("업데이트 후 문제가 있을 때 바로 이전 정상 버전으로 되돌립니다.")
+                }
                 Button(store.isCheckingUpdate ? "확인 중..." : "업데이트 확인") {
                     Task { await store.checkForAppUpdate(manual: true) }
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(store.isCheckingUpdate || store.isUpdatingApp)
+                .disabled(store.isCheckingUpdate || store.isUpdatingApp || store.isRollingBackApp)
             }
 
             if store.canBuildFromLocalRepo {
@@ -5341,6 +5367,16 @@ struct ContentView: View {
         .sheet(isPresented: $store.showAgentConnectSheet) {
             AgentConnectionSheet()
                 .environmentObject(store)
+        }
+        .alert(store.rollbackPromptTitle, isPresented: $store.showRollbackPrompt) {
+            Button("이전 버전으로 롤백", role: .destructive) {
+                Task { await store.performRollbackToPreviousVersion() }
+            }
+            Button("현재 버전 유지", role: .cancel) {
+                store.keepCurrentVersionAfterRollbackPrompt()
+            }
+        } message: {
+            Text(store.rollbackPromptMessage)
         }
         .onAppear { store.startPolling() }
         .onDisappear { store.stopPolling() }
