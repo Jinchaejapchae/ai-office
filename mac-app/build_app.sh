@@ -21,6 +21,39 @@ if pgrep -f "$BIN_OUT" >/dev/null 2>&1; then
   sleep 0.5
 fi
 
+# 업데이트/재빌드 전 직전 정상 버전(.app) 스냅샷 보관 (이미 미검증 pending 상태면 기존 정상 백업 유지)
+ROLLBACK_DIR="${AI_OFFICE_ROLLBACK_DIR:-$HOME/Library/Application Support/AIOffice/Rollback}"
+ROLLBACK_APP="$ROLLBACK_DIR/Previous.app"
+ROLLBACK_META="$ROLLBACK_DIR/meta.json"
+PENDING_CHECK="$ROLLBACK_DIR/pending_check.json"
+BOOT_OK_FILE="$ROLLBACK_DIR/boot_ok.json"
+BACKED_UP_PREV_VER=""
+if [ -f "$APP_DIR/Contents/Info.plist" ] && [ -x "$BIN_OUT" ]; then
+  if [ ! -f "$PENDING_CHECK" ] || [ ! -f "$ROLLBACK_APP/Contents/Info.plist" ]; then
+    mkdir -p "$ROLLBACK_DIR"
+    PREV_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist" 2>/dev/null || echo '이전')"
+    STAGE_BAK="$ROLLBACK_DIR/Previous.staging.app"
+    rm -rf "$STAGE_BAK"
+    if command -v ditto >/dev/null 2>&1 && ditto "$APP_DIR" "$STAGE_BAK" 2>/dev/null; then
+      rm -rf "$ROLLBACK_APP"
+      mv "$STAGE_BAK" "$ROLLBACK_APP"
+      BACKED_UP_PREV_VER="$PREV_VER"
+      python3 - "$ROLLBACK_META" "$PREV_VER" "$APP_VERSION" <<'PY' 2>/dev/null || true
+import datetime, json, sys
+meta = {
+    "previous_version": sys.argv[2],
+    "target_version": sys.argv[3],
+    "backed_up_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "source": "local_build",
+}
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(meta, ensure_ascii=False))
+PY
+    else
+      rm -rf "$STAGE_BAK"
+    fi
+  fi
+fi
+
 echo "SwiftUI 네이티브 앱 컴파일 중..."
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
@@ -115,6 +148,20 @@ if command -v codesign >/dev/null 2>&1; then
     echo "오류: 앱 서명에 실패했습니다. 이 앱은 배포하지 마세요 ($APP_DIR)." >&2
     exit 1
   fi
+fi
+
+# 백업이 있으면 새 빌드 실행 후 18초 헬스체크(이상 시 롤백 팝업)를 활성화한다
+if [ -f "$ROLLBACK_APP/Contents/Info.plist" ]; then
+  rm -f "$BOOT_OK_FILE"
+  PREV_FOR_CHK="${BACKED_UP_PREV_VER:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ROLLBACK_APP/Contents/Info.plist" 2>/dev/null || echo '이전')}"
+  python3 - "$PENDING_CHECK" "$APP_VERSION" "$PREV_FOR_CHK" <<'PY' 2>/dev/null || true
+import json, sys, time
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps({
+    "new_version": sys.argv[2],
+    "previous_version": sys.argv[3],
+    "updated_at": time.time(),
+}, ensure_ascii=False))
+PY
 fi
 
 # Refresh macOS LaunchServices icon cache so Dock never shows a blank generic icon
