@@ -30,7 +30,7 @@ private struct AdminErrorDetail: Codable {
 }
 
 extension OfficeStore {
-    static let familyInviteWebURL = ProcessInfo.processInfo.environment["AI_OFFICE_WEB_URL"] ?? "http://localhost:8080/"
+    static let familyInviteWebURL = "http://localhost:8080/"
 
     func loadAdminInvitedRooms() async {
         guard !hasEmptyAPIKey else {
@@ -160,6 +160,7 @@ struct FamilyInviteSectionView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
                 }
 
                 if !store.invitedRooms.isEmpty {
@@ -180,16 +181,20 @@ struct FamilyInviteSectionView: View {
                                     Image(systemName: "doc.on.doc")
                                         .font(.system(size: 10))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SnappyPressButtonStyle(scale: 0.92, elevated: false))
                                 .help("이 방의 초대 안내·링크 복사")
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                         }
                     }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
+            .animation(OfficeMotion.snappy, value: store.invitedRooms)
+            .animation(OfficeMotion.snappy, value: store.lastInviteGuideText)
         }
     }
 }

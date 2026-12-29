@@ -250,8 +250,10 @@ struct SkillsStorePaneView: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 6)
                         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
                 }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             Divider()
@@ -263,7 +265,7 @@ struct SkillsStorePaneView: View {
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Picker("", selection: $filterKind) {
+                    Picker("", selection: $filterKind.animation(OfficeMotion.snappy)) {
                         Text("전체").tag("all")
                         Text("스킬").tag("skill")
                         Text("MCP").tag("mcp")
@@ -300,6 +302,7 @@ struct SkillsStorePaneView: View {
                             Text("설치됨")
                                 .font(.caption2.bold())
                                 .foregroundStyle(.green)
+                                .transition(.scale(scale: 0.7).combined(with: .opacity))
                         } else {
                             Button("설치") {
                                 Task { await store.installCatalogSkill(item) }
@@ -312,8 +315,12 @@ struct SkillsStorePaneView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 7)
                     .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
+                    .animation(OfficeMotion.snappy, value: isInstalled)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
                 }
             }
         }
+        .animation(OfficeMotion.snappy, value: store.installedSkills)
+        .animation(OfficeMotion.snappy, value: filterKind)
     }
 }

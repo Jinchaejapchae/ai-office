@@ -460,25 +460,52 @@ final class ComposerDraftState: ObservableObject {
         return (atIdx..<draft.endIndex, query)
     }
 
-    func mentionCandidates(activeAgents: [AgentInfo]) -> [MentionCandidate] {
+    var isMentionTriggerActive: Bool {
+        guard activeMentionRangeAndQuery != nil else { return false }
+        return mentionDismissedAt.isEmpty || mentionDismissedAt != draft
+    }
+
+    func mentionCandidates(activeAgents: [AgentInfo], connectedIDs: Set<String>) -> [MentionCandidate] {
         guard let (_, query) = activeMentionRangeAndQuery else { return [] }
         if !mentionDismissedAt.isEmpty && mentionDismissedAt == draft { return [] }
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         if q.isEmpty {
             let activeIDs = Set(activeAgents.map { $0.id })
-            return Self.allMentionCandidates.filter { cand in
-                cand.id == "all" || activeIDs.contains(cand.id)
+            let connectedActive = Self.allMentionCandidates.filter { cand in
+                cand.id != "all" && activeIDs.contains(cand.id) && connectedIDs.contains(cand.id)
             }
+            if connectedActive.isEmpty {
+                let anyConnected = Self.allMentionCandidates.filter { cand in
+                    cand.id != "all" && connectedIDs.contains(cand.id)
+                }
+                if anyConnected.isEmpty { return [] }
+                return [Self.allMentionCandidates[0]] + anyConnected
+            }
+            return [Self.allMentionCandidates[0]] + connectedActive
         }
-        return Self.allMentionCandidates.filter { cand in
+        let matched = Self.allMentionCandidates.filter { cand in
             cand.keywords.contains(where: { $0.contains(q) })
+        }
+        return matched.sorted { a, b in
+            let aConn = (a.id == "all" ? !connectedIDs.isEmpty : connectedIDs.contains(a.id))
+            let bConn = (b.id == "all" ? !connectedIDs.isEmpty : connectedIDs.contains(b.id))
+            if aConn != bConn { return aConn }
+            return false
         }
     }
 
-    func moveMentionSelection(delta: Int, activeAgents: [AgentInfo]) {
-        let count = mentionCandidates(activeAgents: activeAgents).count
+    func moveMentionSelection(delta: Int, activeAgents: [AgentInfo], connectedIDs: Set<String>) {
+        let count = mentionCandidates(activeAgents: activeAgents, connectedIDs: connectedIDs).count
         guard count > 0 else { return }
         mentionIndex = (mentionIndex + delta + count) % count
+    }
+
+    func clearActiveMentionQuery() {
+        if let (range, _) = activeMentionRangeAndQuery {
+            draft.replaceSubrange(range, with: "")
+        }
+        mentionIndex = 0
+        mentionDismissedAt = ""
     }
 
     func applyMention(_ candidate: MentionCandidate) {
@@ -492,12 +519,11 @@ final class ComposerDraftState: ObservableObject {
         mentionDismissedAt = ""
     }
 
-    func applySelectedMention(activeAgents: [AgentInfo]) -> Bool {
-        let list = mentionCandidates(activeAgents: activeAgents)
-        guard !list.isEmpty else { return false }
+    func selectedMentionCandidate(activeAgents: [AgentInfo], connectedIDs: Set<String>) -> MentionCandidate? {
+        let list = mentionCandidates(activeAgents: activeAgents, connectedIDs: connectedIDs)
+        guard !list.isEmpty else { return nil }
         let idx = min(max(0, mentionIndex), list.count - 1)
-        applyMention(list[idx])
-        return true
+        return list[idx]
     }
 
     func dismissMentionPicker() {
@@ -943,9 +969,48 @@ struct ComposerBarView: View {
         !composer.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.pendingAttachments.isEmpty
     }
 
+    private func handleMentionPick(_ cand: MentionCandidate, connectedIDs: Set<String>) {
+        if cand.id == "all" {
+            if connectedIDs.isEmpty {
+                composer.clearActiveMentionQuery()
+                store.showBanner("🔌 현재 연결된 모델이 없습니다. 먼저 비서를 연결해 주세요!")
+                store.openAgentConnect(for: store.connectAgentID)
+                return
+            }
+            composer.applyMention(cand)
+            return
+        }
+        if !connectedIDs.contains(cand.id) {
+            composer.clearActiveMentionQuery()
+            store.promptConnectAgent(cand.id)
+            return
+        }
+        composer.applyMention(cand)
+    }
+
+    private func firstDisconnectedOnlyMention(in text: String, connectedIDs: Set<String>) -> String? {
+        guard store.hasLoadedFeedOnce else { return nil }
+        let lower = text.lowercased()
+        var mentionedIDs: [String] = []
+        for cand in ComposerDraftState.allMentionCandidates where cand.id != "all" {
+            if cand.keywords.contains(where: { lower.contains("@\($0)") }) {
+                mentionedIDs.append(cand.id)
+            }
+        }
+        guard !mentionedIDs.isEmpty else { return nil }
+        if mentionedIDs.contains(where: { connectedIDs.contains($0) }) {
+            return nil
+        }
+        return mentionedIDs.first
+    }
+
     private func submitMessage() {
         guard canSend && !store.isSending else { return }
         let text = composer.draft
+        if let disconnectedID = firstDisconnectedOnlyMention(in: text, connectedIDs: store.connectedAgentIDs) {
+            store.promptConnectAgent(disconnectedID)
+            return
+        }
         composer.clear()
         withAnimation(.spring(response: 0.20, dampingFraction: 0.65)) {
             launchKick = true
@@ -966,10 +1031,34 @@ struct ComposerBarView: View {
 
     var body: some View {
         let activeAgents = store.activeDisplayAgents
-        let candidates = composer.mentionCandidates(activeAgents: activeAgents)
+        let connectedIDs = store.connectedAgentIDs
+        let candidates = composer.mentionCandidates(activeAgents: activeAgents, connectedIDs: connectedIDs)
+        let showEmptyConnectPrompt = composer.isMentionTriggerActive && candidates.isEmpty
         VStack(spacing: 0) {
             if !candidates.isEmpty {
-                mentionPickerView(candidates: candidates)
+                mentionPickerView(candidates: candidates, connectedIDs: connectedIDs)
+            } else if showEmptyConnectPrompt {
+                HStack(spacing: 8) {
+                    Image(systemName: "bolt.slash.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("현재 연결된 모델이 없습니다. 먼저 비서를 연결해 주세요.")
+                        .font(.caption.bold())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("연결 설정 열기") {
+                        composer.clearActiveMentionQuery()
+                        store.openAgentConnect(for: store.connectAgentID)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.orange.opacity(0.32), lineWidth: 1))
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
             }
 
             HStack(alignment: .bottom, spacing: 10) {
@@ -984,7 +1073,7 @@ struct ComposerBarView: View {
                 .buttonStyle(.plain)
                 .help("파일·사진·영상 첨부")
 
-                TextField("지시를 입력하세요 (@전체 또는 @비서, 방향키로 선택)", text: $composer.draft, axis: .vertical)
+                TextField("지시를 입력하세요 (@전체 또는 @연결된 비서, 방향키로 선택)", text: $composer.draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .lineLimit(1...5)
@@ -992,7 +1081,7 @@ struct ComposerBarView: View {
                     .padding(.vertical, 8)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
                     .onChange(of: composer.draft) { _, newValue in
-                        let curCount = composer.mentionCandidates(activeAgents: store.activeDisplayAgents).count
+                        let curCount = composer.mentionCandidates(activeAgents: store.activeDisplayAgents, connectedIDs: store.connectedAgentIDs).count
                         if composer.mentionIndex >= curCount {
                             composer.mentionIndex = 0
                         }
@@ -1001,36 +1090,46 @@ struct ComposerBarView: View {
                         }
                     }
                     .onKeyPress(.upArrow) {
-                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents).isEmpty else { return .ignored }
-                        composer.moveMentionSelection(delta: -1, activeAgents: store.activeDisplayAgents)
+                        let cids = store.connectedAgentIDs
+                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents, connectedIDs: cids).isEmpty else { return .ignored }
+                        composer.moveMentionSelection(delta: -1, activeAgents: store.activeDisplayAgents, connectedIDs: cids)
                         return .handled
                     }
                     .onKeyPress(.downArrow) {
-                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents).isEmpty else { return .ignored }
-                        composer.moveMentionSelection(delta: 1, activeAgents: store.activeDisplayAgents)
+                        let cids = store.connectedAgentIDs
+                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents, connectedIDs: cids).isEmpty else { return .ignored }
+                        composer.moveMentionSelection(delta: 1, activeAgents: store.activeDisplayAgents, connectedIDs: cids)
                         return .handled
                     }
                     .onKeyPress(.leftArrow) {
-                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents).isEmpty else { return .ignored }
-                        composer.moveMentionSelection(delta: -1, activeAgents: store.activeDisplayAgents)
+                        let cids = store.connectedAgentIDs
+                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents, connectedIDs: cids).isEmpty else { return .ignored }
+                        composer.moveMentionSelection(delta: -1, activeAgents: store.activeDisplayAgents, connectedIDs: cids)
                         return .handled
                     }
                     .onKeyPress(.rightArrow) {
-                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents).isEmpty else { return .ignored }
-                        composer.moveMentionSelection(delta: 1, activeAgents: store.activeDisplayAgents)
+                        let cids = store.connectedAgentIDs
+                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents, connectedIDs: cids).isEmpty else { return .ignored }
+                        composer.moveMentionSelection(delta: 1, activeAgents: store.activeDisplayAgents, connectedIDs: cids)
                         return .handled
                     }
                     .onKeyPress(.tab) {
-                        guard composer.applySelectedMention(activeAgents: store.activeDisplayAgents) else { return .ignored }
+                        let cids = store.connectedAgentIDs
+                        guard let cand = composer.selectedMentionCandidate(activeAgents: store.activeDisplayAgents, connectedIDs: cids) else { return .ignored }
+                        handleMentionPick(cand, connectedIDs: cids)
                         return .handled
                     }
                     .onKeyPress(.escape) {
-                        guard !composer.mentionCandidates(activeAgents: store.activeDisplayAgents).isEmpty else { return .ignored }
+                        guard composer.isMentionTriggerActive else { return .ignored }
                         composer.dismissMentionPicker()
                         return .handled
                     }
                     .onSubmit {
-                        if composer.applySelectedMention(activeAgents: store.activeDisplayAgents) { return }
+                        let cids = store.connectedAgentIDs
+                        if let cand = composer.selectedMentionCandidate(activeAgents: store.activeDisplayAgents, connectedIDs: cids) {
+                            handleMentionPick(cand, connectedIDs: cids)
+                            return
+                        }
                         submitMessage()
                     }
 
@@ -1070,15 +1169,15 @@ struct ComposerBarView: View {
         }
     }
 
-    private func mentionPickerView(candidates: [MentionCandidate]) -> some View {
+    private func mentionPickerView(candidates: [MentionCandidate], connectedIDs: Set<String>) -> some View {
         let activeIdx = min(max(0, composer.mentionIndex), max(0, candidates.count - 1))
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Text("@ 멘션 대상 선택")
+                Text("@ 연결된 모델 선택")
                     .font(.caption2.bold())
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("↑↓ 방향키 이동 · Enter 선택 · Esc 닫기")
+                Text("↑↓ 이동 · Enter 선택 · 미연결 선택 시 연결 요청")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1089,26 +1188,40 @@ struct ComposerBarView: View {
                 HStack(spacing: 6) {
                     ForEach(Array(candidates.enumerated()), id: \.element.id) { idx, cand in
                         let selected = (idx == activeIdx)
+                        let isConnected = (cand.id == "all" ? !connectedIDs.isEmpty : connectedIDs.contains(cand.id))
                         Button {
-                            composer.applyMention(cand)
+                            handleMentionPick(cand, connectedIDs: connectedIDs)
                         } label: {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text("@\(cand.label)")
-                                    .font(.system(size: 12.5, weight: .bold))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                Text(cand.subtitle)
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(isConnected ? Color.green : Color.secondary.opacity(0.55))
+                                        .frame(width: 6, height: 6)
+                                    Text("@\(cand.label)")
+                                        .font(.system(size: 12.5, weight: .bold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                Text(isConnected ? cand.subtitle : "미연결 · 클릭해 연결 요청")
                                     .font(.system(size: 10))
-                                    .foregroundStyle(selected ? Color.white.opacity(0.85) : Color.secondary)
+                                    .foregroundStyle(
+                                        selected
+                                            ? Color.white.opacity(0.85)
+                                            : (isConnected ? Color.secondary : Color.orange)
+                                    )
                                     .lineLimit(1)
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(selected ? Color.accentColor : Color.primary.opacity(0.06))
+                                    .fill(
+                                        selected
+                                            ? (isConnected ? Color.accentColor : Color.orange)
+                                            : Color.primary.opacity(isConnected ? 0.06 : 0.03)
+                                    )
                             )
-                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .foregroundStyle(selected ? Color.white : (isConnected ? Color.primary : Color.secondary))
                         }
                         .buttonStyle(.plain)
                     }
