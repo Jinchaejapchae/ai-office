@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AVKit
+import CryptoKit
 import Foundation
 import UserNotifications
 import SwiftUI
@@ -1375,6 +1376,8 @@ final class OfficeStore: ObservableObject {
     private var feedOldestSeq: Int? = nil
     private var feedNewestSeq: Int? = nil
     private var feedLastClearedBeforeSeq: Int = 0
+    private var ackSentIDs: Set<String> = []  // 증분 피드는 읽음 표시를 돌려주지 않으므로 보낸 것을 기억한다
+    private var lastSnapshot: (sessionID: String, items: [ChatItem])? = nil
     private var inFlightHTMLArtifactIDs: Set<String> = []
     private var cachedAllArtifacts: [WorkspaceArtifact] = []
     private var cachedItemArtifactsByItemID: [String: [WorkspaceArtifact]] = [:]
@@ -1497,16 +1500,16 @@ final class OfficeStore: ObservableObject {
         if loadedHTMLArtifacts[artifactID] != nil || inFlightHTMLArtifactIDs.contains(artifactID) {
             return
         }
+        let requestedKey = apiKey
         inFlightHTMLArtifactIDs.insert(artifactID)
         defer { inFlightHTMLArtifactIDs.remove(artifactID) }
         do {
             let req = try makeRequest(path: "/api/chat/html-artifact/\(artifactID)")
             let data = try await performData(req)
+            guard requestedKey == apiKey else { return }
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let html = obj["html"] as? String, !html.isEmpty {
+               let html = obj["content"] as? String, !html.isEmpty {
                 loadedHTMLArtifacts[artifactID] = html
-            } else if let raw = String(data: data, encoding: .utf8), !raw.isEmpty {
-                loadedHTMLArtifacts[artifactID] = raw
             }
         } catch {
             // Keep unloaded so user can retry on next preview/export
@@ -1814,18 +1817,56 @@ final class OfficeStore: ObservableObject {
         let hasMore: Bool
     }
 
-    private func feedSnapshotURL(for sid: String) -> URL {
+    private static var feedSnapshotDir: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("ai-office-feed-cache", isDirectory: true)
+        return base.appendingPathComponent("ai-office-feed-cache", isDirectory: true)
+    }
+
+    /// 키를 바꾸면 방도 바뀐다. 다른 방의 저장된 대화가 보이지 않게 키별로 파일을 나눈다(키 자체는 이름에 남지 않는다).
+    private var feedSnapshotScope: String {
+        SHA256.hash(data: Data("\(relayURL)|\(apiKey)".utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func feedSnapshotURL(for sid: String) -> URL {
+        let dir = Self.feedSnapshotDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
         let safe = sid.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        return dir.appendingPathComponent("feed-\(String(safe)).json")
+        return dir.appendingPathComponent("feed-\(feedSnapshotScope)-\(String(safe)).json")
     }
+
+    private func dropFeedSnapshot(for sid: String) {
+        lastSnapshot = nil
+        let url = feedSnapshotURL(for: sid)
+        Self.snapshotQueue.async { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// 다른 키로 저장했거나 7일이 지난 대화 사본을 지운다.
+    private func pruneFeedSnapshots() {
+        let dir = Self.feedSnapshotDir
+        let keep = "feed-\(feedSnapshotScope)-"
+        Self.snapshotQueue.async {
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.contentModificationDateKey]
+            )) ?? []
+            for file in files where file.lastPathComponent.hasPrefix("feed-") {
+                let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                let isOld = modified.map { Date().timeIntervalSince($0) > 7 * 86400 } ?? true
+                if isOld || !file.lastPathComponent.hasPrefix(keep) {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    /// 저장과 삭제가 뒤바뀌지 않게 한 줄로 처리한다.
+    private static let snapshotQueue = DispatchQueue(label: "ai-office.feed-snapshot", qos: .utility)
 
     private func saveFeedSnapshot(for sid: String) {
         let tail = Array(items.suffix(Self.feedPageSize))
+        if let last = lastSnapshot, last.sessionID == sid, last.items == tail { return }
+        lastSnapshot = (sid, tail)
         let snap = FeedDiskSnapshot(
             sessionID: sid,
             savedAt: Date().timeIntervalSince1970,
@@ -1833,11 +1874,11 @@ final class OfficeStore: ObservableObject {
             sessions: sessions,
             oldestSeq: tail.first?.seq ?? feedOldestSeq,
             newestSeq: feedNewestSeq ?? tail.last?.seq,
-            hasMore: feedHasMoreOnServer
+            hasMore: feedHasMoreOnServer || items.count > tail.count
         )
         let url = feedSnapshotURL(for: sid)
-        guard let encoded = try? JSONEncoder().encode(snap) else { return }
-        DispatchQueue.global(qos: .utility).async {
+        Self.snapshotQueue.async {
+            guard let encoded = try? JSONEncoder().encode(snap) else { return }
             try? encoded.write(to: url, options: .atomic)
         }
     }
@@ -1920,6 +1961,7 @@ final class OfficeStore: ObservableObject {
             self.selectedParticipants = Set(saved)
         }
         loadSavedAPIKey()
+        pruneFeedSnapshots()
         hydrateFeedFromSnapshot(for: currentSessionID)
         refreshLocalBridgeState()
         refreshLocalAgentAuthStatus()
@@ -2338,7 +2380,16 @@ final class OfficeStore: ObservableObject {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try (trimmed + "\n").write(to: Self.keyFileURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.keyFileURL.path)
-            self.apiKey = trimmed
+            if self.apiKey != trimmed {
+                self.apiKey = trimmed
+                pruneFeedSnapshots()
+                loadedHTMLArtifacts = [:]
+                ackSentIDs = []
+                currentSessionID = ""  // 방이 바뀌었으니 아래에서 기본 회의실부터 새로 받는다
+                sessions = []
+                selectSession("default")
+                if pollTask != nil { startPolling() }  // 실시간 연결도 새 키로 다시 맺는다
+            }
             self.apiKeyInput = ""
             self.needsAPIKey = false
             self.errorMessage = nil
@@ -2682,6 +2733,7 @@ final class OfficeStore: ObservableObject {
             )
             let data = try await performData(req)
             let decoded = try JSONDecoder().decode(SessionMutationResponse.self, from: data)
+            dropFeedSnapshot(for: sess.id)
             if let list = decoded.sessions, !list.isEmpty {
                 self.sessions = list
             }
@@ -2709,6 +2761,7 @@ final class OfficeStore: ObservableObject {
     func refreshFeed() async {
         guard !apiKey.isEmpty else { return }
         let requestedSid = currentSessionID
+        let requestedKey = apiKey  // 받는 사이 키를 바꾸면 이전 방의 대화이므로 버린다
         let useDelta = hasLoadedFeedOnce && (feedNewestSeq != nil)
         do {
             let encodedSid = requestedSid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
@@ -2723,7 +2776,7 @@ final class OfficeStore: ObservableObject {
                 req.setValue(etag, forHTTPHeaderField: "If-None-Match")
             }
             let (data, response) = try await session.data(for: req)
-            guard requestedSid == self.currentSessionID else { return }
+            guard requestedSid == self.currentSessionID, requestedKey == self.apiKey else { return }
             var responseETag: String? = nil
             if let http = response as? HTTPURLResponse {
                 if http.statusCode == 304 {
@@ -2769,10 +2822,11 @@ final class OfficeStore: ObservableObject {
                 if self.sessions != list {
                     self.sessions = list
                 }
-                if !list.contains(where: { sess in sess.id == self.currentSessionID }) {
-                    self.currentSessionID = "default"
-                    self.resetFeedPaginationCursors()
-                    UserDefaults.standard.set("default", forKey: "ai_office_session_id")
+                if requestedSid != "default", !list.contains(where: { sess in sess.id == requestedSid }) {
+                    // 보던 세션이 사라졌다. 받은 대화는 그 세션 것이므로 버리고 기본 회의실을 새로 받는다.
+                    self.dropFeedSnapshot(for: requestedSid)
+                    self.selectSession("default")
+                    return
                 }
             }
             if let archivedCnt = decoded.archived_sessions_count, self.archivedSessionsCount != archivedCnt {
@@ -2803,7 +2857,12 @@ final class OfficeStore: ObservableObject {
             }
 
             let prevNewestSeq = self.feedNewestSeq
-            let incomingItems = decoded.items ?? []
+            var incomingItems = decoded.items ?? []
+            if decoded.delta == true, feedHasMoreOnServer, let oldest = feedOldestSeq {
+                // 아직 불러오지 않은 옛 대화가 바뀐 것(첨부 삭제 등)은 새 답변으로 알리거나 끼워 넣지 않는다
+                let loaded = Set(self.items.map { $0.id })
+                incomingItems.removeAll { $0.acked == true && ($0.seq ?? 0) < oldest && !loaded.contains($0.id) }
+            }
             if decoded.delta == true {
                 if !incomingItems.isEmpty {
                     self.deliverReplyNotifications(for: incomingItems)
@@ -2856,6 +2915,8 @@ final class OfficeStore: ObservableObject {
             }
             if !self.items.isEmpty {
                 self.saveFeedSnapshot(for: requestedSid)
+            } else {
+                self.dropFeedSnapshot(for: requestedSid)  // 다른 기기에서 비운 대화가 다음 실행 때 다시 보이지 않게
             }
 
             let nextMeetings = decoded.active_meetings ?? []
@@ -2874,12 +2935,19 @@ final class OfficeStore: ObservableObject {
             }
             self.reportFeedHealthSuccess()
 
-            let unacked = self.items.filter { ($0.acked != true) && $0.status == "done" }.map { $0.id }
+            let unacked = self.items
+                .filter { $0.acked != true && $0.status == "done" && !self.ackSentIDs.contains($0.id) }
+                .map { $0.id }
             if !unacked.isEmpty {
-                let ackReq = try? makeRequest(path: "/api/chat/ack", method: "POST", jsonBody: ["ids": unacked])
-                if let ackReq { _ = try? await session.data(for: ackReq) }
+                self.ackSentIDs.formUnion(unacked)
+                do {
+                    _ = try await performData(makeRequest(path: "/api/chat/ack", method: "POST", jsonBody: ["ids": unacked]))
+                } catch {
+                    self.ackSentIDs.subtract(unacked)  // 다음 새로고침 때 다시 보낸다
+                }
             }
         } catch {
+            guard requestedKey == self.apiKey else { return }
             self.errorMessage = error.localizedDescription
             self.reportFeedHealthFailure(error.localizedDescription)
         }
@@ -2892,6 +2960,7 @@ final class OfficeStore: ObservableObject {
             return
         }
         let requestedSid = currentSessionID
+        let requestedKey = apiKey
         isLoadingOlderMessages = true
         defer { isLoadingOlderMessages = false }
         do {
@@ -2900,7 +2969,7 @@ final class OfficeStore: ObservableObject {
                 path: "/api/chat/feed?session_id=\(encodedSid)&limit=\(Self.feedPageSize)&before_seq=\(oldest)&compact_html=1"
             )
             let data = try await performData(req)
-            guard requestedSid == self.currentSessionID else { return }
+            guard requestedSid == self.currentSessionID, requestedKey == self.apiKey else { return }
             let decoded = try JSONDecoder().decode(FeedResponse.self, from: data)
             let olderItems = decoded.items ?? []
             self.feedHasMoreOnServer = decoded.has_more ?? false
@@ -3037,6 +3106,7 @@ final class OfficeStore: ObservableObject {
             let encodedSid = currentSessionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
             let req = try makeRequest(path: "/api/chat/clear?session_id=\(encodedSid)", method: "POST")
             _ = try await performData(req)
+            dropFeedSnapshot(for: currentSessionID)
             resetFeedPaginationCursors()
             hasLoadedFeedOnce = false
             rebuildArtifactCaches(for: [])
