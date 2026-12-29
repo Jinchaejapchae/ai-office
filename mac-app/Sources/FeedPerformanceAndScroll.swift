@@ -360,13 +360,13 @@ struct MarkdownTableView: View {
         }
     }
 
-    private func compactMaxWidth(for col: Int, maxChars: [Int]) -> CGFloat? {
+    private func compactFixedWidth(for col: Int, maxChars: [Int]) -> CGFloat? {
         guard !needsHorizontalScroll, colCount >= 2, col < maxChars.count else { return nil }
         let cLen = maxChars[col]
         let longest = maxChars.max() ?? 1
-        // Give short label columns (e.g. "구분") a neat cap so content columns get the rest of the width.
+        // Give short label columns (e.g. "구분") a fixed width so flexible content columns align identically on every row.
         if cLen <= 24 && longest >= cLen * 2 {
-            return min(200, max(96, CGFloat(cLen) * 9.5 + 24))
+            return min(195, max(96, CGFloat(cLen) * 8.5 + 24))
         }
         return nil
     }
@@ -395,62 +395,62 @@ struct MarkdownTableView: View {
             .padding(.vertical, isHeader ? 8 : 7)
 
         if needsHorizontalScroll {
-            base
-                .frame(width: fixedScrollColumnWidth(for: col, maxChars: maxChars), alignment: align.topFrameAlignment)
-                .fixedSize(horizontal: false, vertical: true)
-        } else if let cap = compactMaxWidth(for: col, maxChars: maxChars) {
-            base
-                .frame(minWidth: 76, maxWidth: cap, alignment: align.topFrameAlignment)
-                .fixedSize(horizontal: false, vertical: true)
+            base.frame(width: fixedScrollColumnWidth(for: col, maxChars: maxChars), alignment: align.topFrameAlignment)
+        } else if let fixedW = compactFixedWidth(for: col, maxChars: maxChars) {
+            base.frame(width: fixedW, alignment: align.topFrameAlignment)
         } else {
-            base
-                .frame(minWidth: 72, maxWidth: .infinity, alignment: align.topFrameAlignment)
-                .fixedSize(horizontal: false, vertical: true)
+            base.frame(maxWidth: .infinity, alignment: align.topFrameAlignment)
         }
     }
 
     @ViewBuilder
-    private var tableGrid: some View {
+    private func tableRow(
+        cells: [AttributedString],
+        isHeader: Bool,
+        background: Color,
+        maxChars: [Int],
+        vLineColor: Color
+    ) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            ForEach(0..<colCount, id: \.self) { col in
+                let align = col < table.alignments.count ? table.alignments[col] : .leading
+                let text = col < cells.count ? cells[col] : AttributedString("")
+                if col > 0 {
+                    Rectangle()
+                        .fill(vLineColor)
+                        .frame(width: 1)
+                }
+                tableCell(text, col: col, align: align, isHeader: isHeader, maxChars: maxChars)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(background)
+    }
+
+    @ViewBuilder
+    private var tableStack: some View {
         let maxChars = columnMaxChars
         let headerBg = Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06)
         let stripeBg = Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025)
         let vLineColor = Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
 
-        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-            GridRow {
-                ForEach(0..<colCount, id: \.self) { col in
-                    let align = col < table.alignments.count ? table.alignments[col] : .leading
-                    if col > 0 {
-                        Rectangle()
-                            .fill(vLineColor)
-                            .frame(width: 1)
-                            .gridCellUnsizedAxes(.vertical)
-                    }
-                    let headerText = col < table.headers.count ? table.headers[col] : AttributedString("")
-                    tableCell(headerText, col: col, align: align, isHeader: true, maxChars: maxChars)
-                }
-            }
-            .background(headerBg)
-
+        VStack(alignment: .leading, spacing: 0) {
+            tableRow(
+                cells: table.headers,
+                isHeader: true,
+                background: headerBg,
+                maxChars: maxChars,
+                vLineColor: vLineColor
+            )
             Divider()
-
             ForEach(0..<table.rows.count, id: \.self) { rowIdx in
-                let row = table.rows[rowIdx]
-                GridRow {
-                    ForEach(0..<colCount, id: \.self) { col in
-                        let align = col < table.alignments.count ? table.alignments[col] : .leading
-                        let cellText = col < row.count ? row[col] : AttributedString("")
-                        if col > 0 {
-                            Rectangle()
-                                .fill(vLineColor)
-                                .frame(width: 1)
-                                .gridCellUnsizedAxes(.vertical)
-                        }
-                        tableCell(cellText, col: col, align: align, isHeader: false, maxChars: maxChars)
-                    }
-                }
-                .background(rowIdx % 2 == 1 ? stripeBg : Color.clear)
-
+                tableRow(
+                    cells: table.rows[rowIdx],
+                    isHeader: false,
+                    background: rowIdx % 2 == 1 ? stripeBg : Color.clear,
+                    maxChars: maxChars,
+                    vLineColor: vLineColor
+                )
                 if rowIdx + 1 < table.rows.count {
                     Divider().opacity(0.55)
                 }
@@ -463,10 +463,10 @@ struct MarkdownTableView: View {
         Group {
             if needsHorizontalScroll {
                 ScrollView(.horizontal, showsIndicators: true) {
-                    tableGrid
+                    tableStack
                 }
             } else {
-                tableGrid
+                tableStack
             }
         }
         .background(
