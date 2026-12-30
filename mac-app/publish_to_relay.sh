@@ -39,6 +39,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# --skip-build면 이미 빌드된 앱의 버전을 그대로 써야 한다. 다르면 받는 쪽 앱이 업데이트를 거부한다.
+if [ -z "$VERSION" ] && [ "$SKIP_BUILD" -eq 1 ] && [ -f "$APP_DIR/Contents/Info.plist" ]; then
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist" 2>/dev/null || true)"
+fi
 [ -n "$VERSION" ] || VERSION="$(date +%Y.%m.%d-%H%M)"
 [ -n "$NOTES" ] || NOTES="최신 기능 및 버그 수정"
 
@@ -66,6 +70,11 @@ fi
 
 if [ ! -f "$APP_DIR/Contents/Info.plist" ]; then
   echo "오류: 빌드된 앱을 찾을 수 없습니다 ($APP_DIR)." >&2
+  exit 1
+fi
+BUILT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Contents/Info.plist" 2>/dev/null || true)"
+if [ -n "$BUILT_VER" ] && [ "$BUILT_VER" != "$VERSION" ]; then
+  echo "오류: 앱 버전($BUILT_VER)과 올릴 버전($VERSION)이 달라요. 받는 쪽에서 업데이트가 거부됩니다." >&2
   exit 1
 fi
 
