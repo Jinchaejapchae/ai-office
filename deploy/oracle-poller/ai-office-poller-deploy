@@ -1,0 +1,205 @@
+#!/usr/bin/python3 -B
+"""Update the AI office poller from a bundle that GitHub Actions sends.
+
+Install as root at /usr/local/bin/ai-office-poller-deploy (root-owned, 0755)
+and start it only through the deploy key's line in ~/.ssh/authorized_keys:
+
+    restrict,command="/usr/local/bin/ai-office-poller-deploy" ssh-ed25519 AAAA... ai-office-deploy
+
+The key can then do two things and nothing else:
+
+    deploy <commit>   read a .tar.gz of worker/*.py on stdin, back up, copy, restart,
+                      check the service, and roll back if it does not stay up
+    status            print the service state and the last deployed commit
+
+It never touches the relay (ai-office-relay) or anything outside ~/ai-office-tools.
+"""
+
+from __future__ import annotations
+
+import datetime
+import fcntl
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+SERVICE = "ai-office-poller"
+SYSTEMCTL = "/usr/bin/systemctl"
+TOOLS = Path(os.environ.get("AI_OFFICE_TOOLS_DIR") or Path.home() / "ai-office-tools")
+STATE = Path.home() / ".local" / "state" / "ai-office-deploy"
+BACKUP_PREFIX = "ai-office-tools.bak-deploy-"
+KEEP_BACKUPS = 5
+MAX_BUNDLE = 8 * 1024 * 1024
+NAME_RE = re.compile(r"[A-Za-z0-9_]+\.py")
+COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+SETTLE_FIRST = 3
+SETTLE_SECOND = 12
+
+
+class Refused(Exception):
+    pass
+
+
+def log(msg: str) -> None:
+    line = f"{datetime.datetime.now().isoformat(timespec='seconds')} {msg}"
+    print(line, flush=True)
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(STATE / "deploy.log", "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def read_bundle(stream) -> dict[str, bytes]:
+    data = stream.read(MAX_BUNDLE + 1)
+    if len(data) > MAX_BUNDLE:
+        raise Refused("bundle too large")
+    files: dict[str, bytes] = {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            for member in tar.getmembers():
+                name = member.name[2:] if member.name.startswith("./") else member.name
+                if member.isdir() and name in ("", "."):
+                    continue
+                if (
+                    not member.isfile()
+                    or not NAME_RE.fullmatch(name)
+                    or name.startswith("test_")
+                    or name == "conftest.py"
+                    or name in files
+                ):
+                    raise Refused(f"unexpected entry in bundle: {member.name!r}")
+                handle = tar.extractfile(member)
+                if handle is None:
+                    raise Refused(f"unreadable entry: {name}")
+                files[name] = handle.read()
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        raise Refused(f"bad bundle: {exc}") from exc
+    if "poller.py" not in files:
+        raise Refused("bundle has no poller.py")
+    for name, body in files.items():
+        try:
+            compile(body, name, "exec", dont_inherit=True)
+        except (SyntaxError, ValueError) as exc:
+            raise Refused(f"{name} does not compile: {exc}") from exc
+    return files
+
+
+def service_show() -> tuple[str, str]:
+    out = subprocess.run(
+        [SYSTEMCTL, "show", SERVICE, "-p", "ActiveState", "-p", "MainPID"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return props.get("ActiveState", "unknown"), props.get("MainPID", "0")
+
+
+def restart() -> None:
+    subprocess.run(["sudo", "-n", SYSTEMCTL, "restart", SERVICE], check=True, timeout=60)
+
+
+def stays_up() -> bool:
+    time.sleep(SETTLE_FIRST)
+    state1, pid1 = service_show()
+    time.sleep(SETTLE_SECOND)
+    state2, pid2 = service_show()
+    log(f"health: {state1}/{pid1} -> {state2}/{pid2}")
+    return state1 == state2 == "active" and pid1 == pid2 and pid1 != "0"
+
+
+def write_files(files: dict[str, bytes]) -> None:
+    for name, body in sorted(files.items()):
+        target = TOOLS / name
+        temp = TOOLS / f".{name}.deploy-tmp"
+        temp.write_bytes(body)
+        temp.chmod(0o644)
+        os.replace(temp, target)
+
+
+def restore(files: dict[str, bytes], backup: Path) -> None:
+    for name in files:
+        old = backup / name
+        if old.is_file() and not old.is_symlink():
+            temp = TOOLS / f".{name}.deploy-tmp"
+            shutil.copy2(old, temp)
+            os.replace(temp, TOOLS / name)
+        else:
+            (TOOLS / name).unlink(missing_ok=True)
+
+
+def prune_backups() -> None:
+    backups = sorted(p for p in TOOLS.parent.glob(BACKUP_PREFIX + "*") if p.is_dir() and not p.is_symlink())
+    for old in backups[:-KEEP_BACKUPS]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def show_journal() -> None:
+    subprocess.run(["journalctl", "-u", SERVICE, "-n", "30", "--no-pager"], check=False)
+
+
+def deploy(commit: str, stream) -> int:
+    files = read_bundle(stream)
+    if not TOOLS.is_dir():
+        raise Refused(f"{TOOLS} does not exist")
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = TOOLS.parent / f"{BACKUP_PREFIX}{stamp}-{commit[:7]}"
+        shutil.copytree(TOOLS, backup, symlinks=True)
+        log(f"deploy {commit}: {len(files)} files, backup {backup.name}")
+        write_files(files)
+        try:
+            restart()
+            ok = stays_up()
+        except (subprocess.SubprocessError, OSError) as exc:
+            log(f"restart failed: {exc}")
+            ok = False
+        if ok:
+            (STATE / "current").write_text(commit + "\n")
+            prune_backups()
+            log(f"deploy {commit}: {SERVICE} is running")
+            return 0
+        log(f"deploy {commit}: {SERVICE} did not stay up, rolling back")
+        show_journal()
+        restore(files, backup)
+        try:
+            restart()
+            back = stays_up()
+        except (subprocess.SubprocessError, OSError) as exc:
+            log(f"restart after rollback failed: {exc}")
+            back = False
+        log("rollback: " + ("old version is running" if back else "old version is NOT running either, check by hand"))
+        return 1
+
+
+def status() -> int:
+    state, pid = service_show()
+    current = STATE / "current"
+    deployed = current.read_text().strip() if current.exists() else "none"
+    print(f"{SERVICE}: {state} (pid {pid}), deployed commit: {deployed}")
+    return 0 if state == "active" else 1
+
+
+def main(command: str, stream) -> int:
+    words = command.split()
+    try:
+        if words == ["status"]:
+            return status()
+        if len(words) == 2 and words[0] == "deploy" and COMMIT_RE.fullmatch(words[1]):
+            return deploy(words[1], stream)
+        raise Refused("allowed commands: 'deploy <commit>' or 'status'")
+    except Refused as exc:
+        log(f"refused: {exc}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(os.environ.get("SSH_ORIGINAL_COMMAND", ""), sys.stdin.buffer))
