@@ -8,7 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_SH="$SCRIPT_DIR/build_app.sh"
 APP_DIR="${AI_OFFICE_APP_DIR:-$HOME/Applications/AI 비서실.app}"
-RELAY_URL="${AI_OFFICE_RELAY_URL:-http://localhost:8000}"
+RELAY_URL_FILE="${AI_OFFICE_RELAY_URL_FILE:-$HOME/.config/ai-office/relay_url}"
+RELAY_URL="${AI_OFFICE_RELAY_URL:-}"
+if [ -z "$RELAY_URL" ] && [ -r "$RELAY_URL_FILE" ]; then
+  RELAY_URL="$(tr -d '\r\n' < "$RELAY_URL_FILE")"
+fi
+[ -n "$RELAY_URL" ] || RELAY_URL="http://localhost:8000"
 RELAY_URL="${RELAY_URL%/}"
 KEY_FILE="${AI_OFFICE_KEY_FILE:-$HOME/.config/ai-office/api_key}"
 
