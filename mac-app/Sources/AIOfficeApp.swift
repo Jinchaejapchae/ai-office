@@ -1952,8 +1952,21 @@ final class OfficeStore: ObservableObject {
     }
 
     init() {
+        // 릴레이 주소: 환경변수 > ~/.config/ai-office/relay_url 파일 > 기본값(localhost).
+        // 직접 빌드한 앱도 같은 주소로 붙게, 소스에 개인 주소를 넣지 않고 파일로 둔다.
         let envURL = ProcessInfo.processInfo.environment["AI_OFFICE_RELAY_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.relayURL = (envURL?.isEmpty == false ? envURL! : OfficeCatalog.defaultRelayURL)
+        let fileURL = (try? String(contentsOf: FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/ai-office/relay_url"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenURL: String
+        if let envURL, !envURL.isEmpty {
+            chosenURL = envURL
+        } else if let fileURL, !fileURL.isEmpty {
+            chosenURL = fileURL
+        } else {
+            chosenURL = OfficeCatalog.defaultRelayURL
+        }
+        self.relayURL = chosenURL
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.relayAuth = RelayAuth(relayURL: relayURL)
         self.session = relayAuth.makeSession()
