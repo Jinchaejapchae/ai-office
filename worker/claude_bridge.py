@@ -63,11 +63,28 @@ AGY_FAST_MODEL = os.environ.get("AI_OFFICE_AGY_FAST_MODEL", "gemini-helium").str
 
 _SESSIONS_LOCK = threading.Lock()
 _PENDING_LOCK = threading.Lock()
+_REPO_WORK_LOCKS_GUARD = threading.Lock()
+_REPO_WORK_LOCKS: dict[str, threading.Lock] = {}
 
 WORK_TRIGGER_RE = re.compile(
     r"(?:^|\s)(?:\[작업\]|\[task\]|\[코딩\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?:\s|$)",
     re.IGNORECASE,
 )
+
+CODING_DIVISION_RE = re.compile(
+    r"(?:^|\s)(?:\[코딩분업\]|\[분업코딩\]|\[coding-team\])(?:\s|$)",
+    re.IGNORECASE,
+)
+
+NEW_PROJECT_TAG_RE = re.compile(
+    r"\[(?:새프로젝트|새저장소|new-project|new-repo)\s*:\s*([^\]]+)\]",
+    re.IGNORECASE,
+)
+
+SAFE_PROJECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_FORBIDDEN_PROJECT_NAMES = frozenset({
+    ".", "..", ".git", ".ssh", ".env", ".aws", ".gnupg", "vault", "node_modules",
+})
 
 CODE_CHANGE_INTENT_RE = re.compile(
     r"(고쳐|고치|수정해|수정하|수정 좀|구현해|구현하|추가해|넣어줘|넣어\s*주|만들어|리팩터|리팩토링|"
@@ -115,6 +132,13 @@ APPROVAL_PLAN_APPENDIX = (
     "\n\n[승인 대기 — 읽기 전용 사전 점검]\n"
     "- 대표님이 코드 변경을 요청했으나 아직 승인 전이다. 연결된 경로({repo_path})를 읽기 전용으로 확인해 "
     "어느 파일을 어떻게 바꿀지 3~5줄로 간결하게 계획을 제안해라. 파일 수정은 대표님 승인 직후 전용 브랜치에서 바로 실행된다."
+)
+
+NEW_PROJECT_PLAN_APPENDIX = (
+    "\n\n[새 프로젝트 승인 대기 — 생성 전 계획]\n"
+    "- 대상 새 프로젝트 `{repo_name}`은 아직 로컬에 없으며, 대표님 승인 직후 `{target_path}`에 `git init -b main`으로 자동 생성된 뒤 "
+    "`ai-office/*` 전용 브랜치에서 작업이 실행된다.\n"
+    "- 지금 단계에서는 폴더나 파일을 생성하지 말고, 네 담당 범위에 해당하는 초기 파일 구조와 구현 계획을 3~5줄로 간결하게 제안해라."
 )
 
 WORK_ALLOWED_TOOLS = (
@@ -369,7 +393,7 @@ def is_work_trigger(text: str) -> bool:
 
 
 def code_bridge_rooms() -> set[str]:
-    """Rooms whose owner may use the local repos on this machine (read, `[작업]`, push, merge).
+    """Rooms whose owner may use the local repos on this machine (read, `[작업]`, new project, push, merge).
 
     Every room's own person posts as `web`, so `web` alone does not mean the machine's owner.
     A guest room must never reach the owner's local git repos. Set `AI_OFFICE_CODE_ROOMS`
@@ -400,8 +424,148 @@ def is_owner_direct_item(item: dict[str, Any]) -> bool:
     return False
 
 
+def _get_repo_work_lock(repo_path: Path) -> threading.Lock:
+    try:
+        key = str(repo_path.resolve())
+    except OSError:
+        key = str(repo_path)
+    with _REPO_WORK_LOCKS_GUARD:
+        lock = _REPO_WORK_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_WORK_LOCKS[key] = lock
+        return lock
+
+
+def validate_new_project_name(raw_name: str) -> tuple[bool, str]:
+    """Validate a new local project directory name strictly (no path traversal or sensitive names)."""
+    clean = str(raw_name or "").strip()
+    if not clean:
+        return False, "새 프로젝트 이름이 비어 있어요. 영문·숫자·`-`·`_`로 이름을 적어 주세요 (예: `my-memo-app`)."
+    if "/" in clean or "\\" in clean or ".." in clean or clean.startswith("."):
+        return False, f"보안 규칙상 경로 구분자(`/`, `..`)나 점(`.`)으로 시작하는 이름은 사용할 수 없습니다: `{clean}`"
+    if not SAFE_PROJECT_NAME_RE.match(clean):
+        return (
+            False,
+            f"새 프로젝트 이름은 영문·숫자로 시작하고 영문·숫자·`.`·`_`·`-`만 포함해 1~64자로 적어 주세요: `{clean}`",
+        )
+    if clean.lower() in _FORBIDDEN_PROJECT_NAMES:
+        return False, f"`{clean}`은 시스템·보안 예약 이름이라 새 프로젝트로 만들 수 없습니다."
+    return True, clean
+
+
+def extract_new_project_name(text: str) -> str | None:
+    m = NEW_PROJECT_TAG_RE.search(text or "")
+    if not m:
+        return None
+    return m.group(1).strip()
+
+
+def default_new_project_parent(search_roots: list[Path] | None = None) -> Path:
+    """Choose a safe writable parent folder for newly created git projects."""
+    if search_roots:
+        return search_roots[0].resolve()
+    env_dir = os.environ.get("AI_OFFICE_NEW_PROJECT_ROOT", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    home = Path.home().resolve()
+    for root in default_repo_search_roots():
+        resolved = root.resolve()
+        if resolved == home:
+            continue
+        if (resolved / ".git").exists():
+            continue
+        return resolved
+    return (home / "Projects").resolve()
+
+
+def resolve_new_project_target(
+    raw_name: str,
+    *,
+    repos: dict[str, Path] | None = None,
+    search_roots: list[Path] | None = None,
+) -> tuple[bool, str, Path | None]:
+    """Validate `[새프로젝트:<name>]` and return (ok, clean_name_or_error, target_path)."""
+    ok, clean_or_err = validate_new_project_name(raw_name)
+    if not ok:
+        return False, clean_or_err, None
+    clean = clean_or_err
+    catalog = repos if repos is not None else discover_repos(search_roots)
+    for existing_name, existing_path in catalog.items():
+        if existing_name.lower() == clean.lower():
+            return True, existing_name, existing_path
+    parent = default_new_project_parent(search_roots)
+    target = (parent / clean).resolve()
+    if target.parent != parent:
+        return False, f"보안 규칙상 허용된 프로젝트 폴더 밖 경로는 생성할 수 없습니다: `{clean}`", None
+    return True, clean, target
+
+
+def ensure_new_project_repo(repo_name: str, target_path: Path) -> tuple[bool, str]:
+    """Initialize a fresh local git repo (`main` branch + initial commit) safely when missing.
+
+    Caller MUST enforce owner-direct authorization and hold `_get_repo_work_lock(target_path)`.
+    Returns (ok, 'existing' | 'created' | error_message).
+    """
+    ok, clean_or_err = validate_new_project_name(repo_name)
+    if not ok:
+        return False, clean_or_err
+    if (target_path / ".git").exists():
+        return True, "existing"
+    if target_path.exists():
+        try:
+            has_entries = any(target_path.iterdir())
+        except OSError as exc:
+            return False, f"대상 폴더를 확인할 수 없어 중단했습니다: {exc}"
+        if has_entries:
+            return (
+                False,
+                f"`{target_path}` 폴더가 이미 있지만 git 저장소가 아니어서 안전을 위해 자동 초기화를 중단했습니다.",
+            )
+    try:
+        target_path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"새 프로젝트 폴더 생성에 실패했습니다: {exc}"
+
+    init_proc = _git(target_path, "init", "-b", "main")
+    if init_proc.returncode != 0:
+        fallback_init = _git(target_path, "init")
+        if fallback_init.returncode != 0:
+            err = (fallback_init.stderr or fallback_init.stdout or "").strip()[:200]
+            return False, f"`git init`에 실패했습니다: {err}"
+        _git(target_path, "symbolic-ref", "HEAD", "refs/heads/main")
+
+    name_cfg = _git(target_path, "config", "user.name")
+    if name_cfg.returncode != 0 or not name_cfg.stdout.strip():
+        _git(target_path, "config", "user.name", "AI Office")
+    email_cfg = _git(target_path, "config", "user.email")
+    if email_cfg.returncode != 0 or not email_cfg.stdout.strip():
+        _git(target_path, "config", "user.email", "ai-office@local")
+
+    readme = target_path / "README.md"
+    if not readme.exists():
+        readme.write_text(
+            f"# {repo_name}\n\nAI 비서실에서 자동 생성한 로컬 프로젝트입니다.\n",
+            encoding="utf-8",
+        )
+    gitignore = target_path / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text(
+            ".env\n.env.*\n.DS_Store\n__pycache__/\nnode_modules/\n",
+            encoding="utf-8",
+        )
+    add_proc = _git(target_path, "add", "README.md", ".gitignore")
+    if add_proc.returncode != 0:
+        return False, f"초기 파일 스테이징 실패: {(add_proc.stderr or add_proc.stdout).strip()[:200]}"
+    cm_proc = _git(target_path, "commit", "-m", "chore: initial project scaffold")
+    if cm_proc.returncode != 0:
+        return False, f"초기 커밋 생성 실패: {(cm_proc.stderr or cm_proc.stdout).strip()[:200]}"
+    return True, "created"
+
+
 def is_code_change_intent(text: str) -> bool:
-    return bool(CODE_CHANGE_INTENT_RE.search(text or ""))
+    txt = text or ""
+    return bool(CODE_CHANGE_INTENT_RE.search(txt) or CODING_DIVISION_RE.search(txt))
 
 
 def _strip_leading_mentions(text: str) -> str:
@@ -711,13 +875,22 @@ def publish_work_branch(
         if cm_proc.returncode != 0:
             return False, f"`git commit` 실패: {(cm_proc.stderr or cm_proc.stdout).strip()[:200]}", None
 
+    remote_proc = _git(repo_path, "remote", "get-url", "origin")
+    if remote_proc.returncode != 0 or not remote_proc.stdout.strip():
+        return (
+            True,
+            f"✅ 새 프로젝트 `{repo_name}`의 변경 사항을 로컬 `{branch}` 브랜치에 커밋했습니다.\n"
+            "아직 GitHub 원격 저장소(`origin`)가 연결되어 있지 않아 푸시와 PR 생성은 생략했어요. "
+            "원격 저장소를 생성·연결한 뒤 푸시해 주세요.",
+            None,
+        )
+
     push_proc = _git(repo_path, "push", "-u", "origin", branch, timeout=60)
     if push_proc.returncode != 0:
         err = (push_proc.stderr or push_proc.stdout or "").strip()[:240]
         return False, f"`git push` 실패: {err}", None
 
     gh_exe = gh_bin or os.environ.get("AI_OFFICE_GH_BIN", "gh")
-    remote_proc = _git(repo_path, "remote", "get-url", "origin")
     owner_repo = _parse_github_owner_repo(remote_proc.stdout) if remote_proc.returncode == 0 else None
     base_branch = _default_branch_name(repo_path)
 
@@ -942,11 +1115,12 @@ def _handle_pending_action(
             approved = pop_pending_work(pkey, pending_file=pending_file)
             if not approved:
                 return None
-            if not repo_path.is_dir():
+            create_if_missing = bool(approved.get("create_if_missing"))
+            if not repo_path.is_dir() and not create_if_missing:
                 return f"승인된 `{repo_name}` 저장소 경로를 찾을 수 없어 작업을 중단했습니다."
             saved_prompt = str(approved.get("user_prompt") or fallback_prompt)
             summary_hint = str(approved.get("original_request") or saved_prompt)
-            return run_work_fn(repo_name, repo_path, saved_prompt, summary_hint)
+            return run_work_fn(repo_name, repo_path, saved_prompt, summary_hint, create_if_missing)
         return None
 
     if kind == "publish":
@@ -1029,63 +1203,73 @@ def _run_claude_work(
     pending_file: Path,
     work_timeout: int,
     summary_hint: str = "",
+    create_if_missing: bool = False,
 ) -> str | None:
-    ok, branch_or_err = prepare_work_branch(repo_path, str(item.get("id") or "task"))
-    if not ok:
-        return branch_or_err
-    branch = branch_or_err
+    with _get_repo_work_lock(repo_path):
+        created_note = ""
+        if create_if_missing and not (repo_path / ".git").exists():
+            init_ok, init_state = ensure_new_project_repo(repo_name, repo_path)
+            if not init_ok:
+                return init_state
+            if init_state == "created":
+                created_note = f"🆕 새 로컬 프로젝트 생성: `{repo_path}`\n\n"
 
-    skey = session_key(item, scope=f"work:{repo_name}")
-    existing = load_sessions(sessions_file).get(skey) or {}
-    prev_sid = str(existing.get("claude_session_id") or "").strip() or None
+        ok, branch_or_err = prepare_work_branch(repo_path, str(item.get("id") or "task"))
+        if not ok:
+            return branch_or_err
+        branch = branch_or_err
 
-    work_prompt = (
-        f"{system}"
-        + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
-        + f"\n\n{work_user_prompt}"
-    )
+        skey = session_key(item, scope=f"work:{repo_name}")
+        existing = load_sessions(sessions_file).get(skey) or {}
+        prev_sid = str(existing.get("claude_session_id") or "").strip() or None
 
-    att_dirs = _session_attachment_dirs(item)
-    cmd = _build_claude_cmd(bin_path, mode="work", resume_id=prev_sid, extra_dirs=att_dirs)
-    rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
-    if rc != 0 and prev_sid:
-        cmd = _build_claude_cmd(bin_path, mode="work", resume_id=None, extra_dirs=att_dirs)
-        rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
-    if rc != 0 or not stdout.strip():
-        return None
-
-    reply_text, new_sid = _parse_claude_json_output(stdout)
-    if not reply_text:
-        return None
-
-    final_sid = new_sid or prev_sid
-    if final_sid:
-        save_session_record(
-            skey,
-            {
-                "claude_session_id": final_sid,
-                "room": str(item.get("room") or "default"),
-                "office_session_id": str(item.get("session_id") or "default"),
-                "repo_name": repo_name,
-                "repo_path": str(repo_path),
-                "branch": branch,
-                "mode": "work",
-            },
-            sessions_file=sessions_file,
+        work_prompt = (
+            f"{system}"
+            + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
+            + f"\n\n{work_user_prompt}"
         )
 
-    return _finish_work_reply(
-        agent="claude",
-        agent_mention="Claude",
-        item=item,
-        repo_name=repo_name,
-        repo_path=repo_path,
-        branch=branch,
-        summary_hint=summary_hint or work_user_prompt,
-        reply_text=reply_text,
-        pending_file=pending_file,
-        clean_reply_fn=clean_reply_fn,
-    )
+        att_dirs = _session_attachment_dirs(item)
+        cmd = _build_claude_cmd(bin_path, mode="work", resume_id=prev_sid, extra_dirs=att_dirs)
+        rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
+        if rc != 0 and prev_sid:
+            cmd = _build_claude_cmd(bin_path, mode="work", resume_id=None, extra_dirs=att_dirs)
+            rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
+        if rc != 0 or not stdout.strip():
+            return None
+
+        reply_text, new_sid = _parse_claude_json_output(stdout)
+        if not reply_text:
+            return None
+
+        final_sid = new_sid or prev_sid
+        if final_sid:
+            save_session_record(
+                skey,
+                {
+                    "claude_session_id": final_sid,
+                    "room": str(item.get("room") or "default"),
+                    "office_session_id": str(item.get("session_id") or "default"),
+                    "repo_name": repo_name,
+                    "repo_path": str(repo_path),
+                    "branch": branch,
+                    "mode": "work",
+                },
+                sessions_file=sessions_file,
+            )
+
+        return _finish_work_reply(
+            agent="claude",
+            agent_mention="Claude",
+            item=item,
+            repo_name=repo_name,
+            repo_path=repo_path,
+            branch=branch,
+            summary_hint=summary_hint or work_user_prompt,
+            reply_text=f"{created_note}{reply_text}",
+            pending_file=pending_file,
+            clean_reply_fn=clean_reply_fn,
+        )
 
 
 def run_claude_linked(
@@ -1119,10 +1303,11 @@ def run_claude_linked(
             pending=pending,
             pkey=pkey,
             pending_file=pending_file,
-            run_work_fn=lambda rname, rpath, sprompt, shint: _run_claude_work(
+            run_work_fn=lambda rname, rpath, sprompt, shint, cnew=False: _run_claude_work(
                 bin_path, item, system, sprompt, rname, rpath,
                 clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
                 pending_file=pending_file, work_timeout=work_timeout, summary_hint=shint,
+                create_if_missing=cnew,
             ),
         )
         if handled is not None:
@@ -1138,11 +1323,23 @@ def run_claude_linked(
 
         repos = discover_repos(search_roots)
         matched = resolve_repo_from_text(joined_request, repos)
+        create_new = False
+        if not matched:
+            new_raw = extract_new_project_name(joined_request)
+            if new_raw is not None:
+                ok_new, name_or_err, target_path = resolve_new_project_target(
+                    new_raw, repos=repos, search_roots=search_roots
+                )
+                if not ok_new or target_path is None:
+                    return name_or_err
+                matched = (name_or_err, target_path)
+                create_new = not (target_path / ".git").exists()
         if not matched:
             repo_names = ", ".join(sorted(repos.keys())[:15]) or "(감지된 로컬 git 저장소 없음)"
             return (
                 "어떤 저장소에서 작업할지 찾지 못했어요. 저장소 이름을 함께 적어 주세요!\n"
-                f"- 사용 예: `@Claude [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
+                f"- 기존 저장소 예: `@Claude [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
+                f"- 새 프로젝트 예: `@Claude [작업] [새프로젝트:my-app] 초기 구조 만들어줘`\n"
                 f"- 감지된 로컬 저장소: `{repo_names}`"
             )
 
@@ -1151,18 +1348,42 @@ def run_claude_linked(
             bin_path, item, system, user_prompt, repo_name, repo_path,
             clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
             pending_file=pending_file, work_timeout=work_timeout, summary_hint=joined_request,
+            create_if_missing=create_new,
         )
 
     # Stage 1: Chat / Read-Only mode with automatic session continuity + optional repo read access.
-    # A guest room never gets the owner's local repos, not even to read.
-    repos = discover_repos(search_roots) if is_code_room_item(item) else {}
+    # A guest room never gets the owner's local repos or new-project scaffolding, not even to plan.
+    allow_code_room = is_code_room_item(item)
+    repos = discover_repos(search_roots) if allow_code_room else {}
     matched = resolve_repo_from_text(joined_request, repos)
     add_dir: Path | None = None
     repo_name = ""
     repo_path_str = ""
     scope = "general"
     needs_approval_offer = False
+    pending_create_if_missing = False
     prompt_body = f"{system}\n\n{user_prompt}"
+    if not matched and allow_code_room:
+        new_raw = extract_new_project_name(joined_request)
+        if new_raw is not None:
+            ok_new, name_or_err, target_path = resolve_new_project_target(
+                new_raw, repos=repos, search_roots=search_roots
+            )
+            if not ok_new or target_path is None:
+                return name_or_err
+            if (target_path / ".git").exists():
+                matched = (name_or_err, target_path)
+            else:
+                repo_name = name_or_err
+                repo_path_str = str(target_path)
+                scope = f"new:{repo_name}"
+                needs_approval_offer = True
+                pending_create_if_missing = True
+                prompt_body = (
+                    f"{system}"
+                    + NEW_PROJECT_PLAN_APPENDIX.format(repo_name=repo_name, target_path=repo_path_str)
+                    + f"\n\n{user_prompt}"
+                )
     if matched:
         repo_name, repo_path = matched
         add_dir = _safe_readonly_add_dir(repo_name, repo_path)
@@ -1232,12 +1453,14 @@ def run_claude_linked(
                 "agent": "claude",
                 "repo_name": repo_name,
                 "repo_path": repo_path_str,
+                "create_if_missing": pending_create_if_missing,
                 "user_prompt": user_prompt,
                 "original_request": joined_request,
             },
             pending_file=pending_file,
         )
-        reply_text = reply_text + _approval_banner("Claude", repo_name)
+        banner_label = f"{repo_name} · 새 프로젝트" if pending_create_if_missing else repo_name
+        reply_text = reply_text + _approval_banner("Claude", banner_label)
     elif repo_name:
         reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
 
@@ -1316,78 +1539,88 @@ def _run_agy_work(
     pending_file: Path,
     work_timeout: int,
     summary_hint: str = "",
+    create_if_missing: bool = False,
 ) -> str | None:
-    ok, branch_or_err = prepare_work_branch(repo_path, str(item.get("id") or "task"))
-    if not ok:
-        return branch_or_err
-    branch = branch_or_err
+    with _get_repo_work_lock(repo_path):
+        created_note = ""
+        if create_if_missing and not (repo_path / ".git").exists():
+            init_ok, init_state = ensure_new_project_repo(repo_name, repo_path)
+            if not init_ok:
+                return init_state
+            if init_state == "created":
+                created_note = f"🆕 새 로컬 프로젝트 생성: `{repo_path}`\n\n"
 
-    skey = session_key(item, scope=f"work:{repo_name}")
-    existing = load_sessions(sessions_file).get(skey) or {}
-    chosen_model = AGY_MODEL or None
-    prev_cid = str(existing.get("conversation_id") or "").strip() or None
-    if chosen_model and str(existing.get("model") or "").strip() != chosen_model:
-        prev_cid = None
+        ok, branch_or_err = prepare_work_branch(repo_path, str(item.get("id") or "task"))
+        if not ok:
+            return branch_or_err
+        branch = branch_or_err
 
-    work_prompt = (
-        f"{system}"
-        + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
-        + f"\n\n{work_user_prompt}"
-    )
+        skey = session_key(item, scope=f"work:{repo_name}")
+        existing = load_sessions(sessions_file).get(skey) or {}
+        chosen_model = AGY_MODEL or None
+        prev_cid = str(existing.get("conversation_id") or "").strip() or None
+        if chosen_model and str(existing.get("model") or "").strip() != chosen_model:
+            prev_cid = None
 
-    att_dirs = _session_attachment_dirs(item)
-    used_model = chosen_model
-    cmd = _build_agy_cmd(
-        bin_path, work_prompt, mode="work", conversation_id=prev_cid, extra_dirs=att_dirs, model=used_model
-    )
-    rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
-    if rc != 0 and prev_cid:
+        work_prompt = (
+            f"{system}"
+            + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
+            + f"\n\n{work_user_prompt}"
+        )
+
+        att_dirs = _session_attachment_dirs(item)
+        used_model = chosen_model
         cmd = _build_agy_cmd(
-            bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=used_model
+            bin_path, work_prompt, mode="work", conversation_id=prev_cid, extra_dirs=att_dirs, model=used_model
         )
         rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
-    if rc != 0 and used_model:
-        used_model = None
-        cmd = _build_agy_cmd(
-            bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=None
+        if rc != 0 and prev_cid:
+            cmd = _build_agy_cmd(
+                bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=used_model
+            )
+            rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+        if rc != 0 and used_model:
+            used_model = None
+            cmd = _build_agy_cmd(
+                bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=None
+            )
+            rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+        if rc != 0 or not stdout.strip():
+            return None
+
+        reply_text, new_cid = _parse_agy_json_output(stdout)
+        if not reply_text:
+            return None
+
+        final_cid = new_cid or prev_cid
+        if final_cid:
+            save_session_record(
+                skey,
+                {
+                    "conversation_id": final_cid,
+                    "room": str(item.get("room") or "default"),
+                    "office_session_id": str(item.get("session_id") or "default"),
+                    "repo_name": repo_name,
+                    "repo_path": str(repo_path),
+                    "branch": branch,
+                    "mode": "work",
+                    "model": used_model or "",
+                },
+                sessions_file=sessions_file,
+            )
+
+        return _finish_work_reply(
+            agent="antigravity",
+            agent_mention="Antigravity",
+            item=item,
+            repo_name=repo_name,
+            repo_path=repo_path,
+            branch=branch,
+            summary_hint=summary_hint or work_user_prompt,
+            reply_text=f"{created_note}{reply_text}",
+            pending_file=pending_file,
+            clean_reply_fn=clean_reply_fn,
         )
-        rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
-    if rc != 0 or not stdout.strip():
-        return None
-
-    reply_text, new_cid = _parse_agy_json_output(stdout)
-    if not reply_text:
-        return None
-
-    final_cid = new_cid or prev_cid
-    if final_cid:
-        save_session_record(
-            skey,
-            {
-                "conversation_id": final_cid,
-                "room": str(item.get("room") or "default"),
-                "office_session_id": str(item.get("session_id") or "default"),
-                "repo_name": repo_name,
-                "repo_path": str(repo_path),
-                "branch": branch,
-                "mode": "work",
-                "model": used_model or "",
-            },
-            sessions_file=sessions_file,
-        )
-
-    return _finish_work_reply(
-        agent="antigravity",
-        agent_mention="Antigravity",
-        item=item,
-        repo_name=repo_name,
-        repo_path=repo_path,
-        branch=branch,
-        summary_hint=summary_hint or work_user_prompt,
-        reply_text=reply_text,
-        pending_file=pending_file,
-        clean_reply_fn=clean_reply_fn,
-    )
 
 
 def run_agy_linked(
@@ -1421,10 +1654,11 @@ def run_agy_linked(
             pending=pending,
             pkey=pkey,
             pending_file=pending_file,
-            run_work_fn=lambda rname, rpath, sprompt, shint: _run_agy_work(
+            run_work_fn=lambda rname, rpath, sprompt, shint, cnew=False: _run_agy_work(
                 bin_path, item, system, sprompt, rname, rpath,
                 clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
                 pending_file=pending_file, work_timeout=work_timeout, summary_hint=shint,
+                create_if_missing=cnew,
             ),
         )
         if handled is not None:
@@ -1440,11 +1674,23 @@ def run_agy_linked(
 
         repos = discover_repos(search_roots)
         matched = resolve_repo_from_text(joined_request, repos)
+        create_new = False
+        if not matched:
+            new_raw = extract_new_project_name(joined_request)
+            if new_raw is not None:
+                ok_new, name_or_err, target_path = resolve_new_project_target(
+                    new_raw, repos=repos, search_roots=search_roots
+                )
+                if not ok_new or target_path is None:
+                    return name_or_err
+                matched = (name_or_err, target_path)
+                create_new = not (target_path / ".git").exists()
         if not matched:
             repo_names = ", ".join(sorted(repos.keys())[:15]) or "(감지된 로컬 git 저장소 없음)"
             return (
                 "어떤 저장소에서 작업할지 찾지 못했어요. 저장소 이름을 함께 적어 주세요!\n"
-                f"- 사용 예: `@Antigravity [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
+                f"- 기존 저장소 예: `@Antigravity [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
+                f"- 새 프로젝트 예: `@Antigravity [작업] [새프로젝트:my-app] 초기 구조 만들어줘`\n"
                 f"- 감지된 로컬 저장소: `{repo_names}`"
             )
 
@@ -1453,18 +1699,42 @@ def run_agy_linked(
             bin_path, item, system, user_prompt, repo_name, repo_path,
             clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
             pending_file=pending_file, work_timeout=work_timeout, summary_hint=joined_request,
+            create_if_missing=create_new,
         )
 
     # Stage 1: Chat / Read-Only mode with automatic conversation continuity + optional repo read access.
-    # A guest room never gets the owner's local repos, not even to read.
-    repos = discover_repos(search_roots) if is_code_room_item(item) else {}
+    # A guest room never gets the owner's local repos or new-project scaffolding, not even to plan.
+    allow_code_room = is_code_room_item(item)
+    repos = discover_repos(search_roots) if allow_code_room else {}
     matched = resolve_repo_from_text(joined_request, repos)
     add_dir: Path | None = None
     repo_name = ""
     repo_path_str = ""
     scope = "general"
     needs_approval_offer = False
+    pending_create_if_missing = False
     prompt_body = f"{system}\n\n{user_prompt}"
+    if not matched and allow_code_room:
+        new_raw = extract_new_project_name(joined_request)
+        if new_raw is not None:
+            ok_new, name_or_err, target_path = resolve_new_project_target(
+                new_raw, repos=repos, search_roots=search_roots
+            )
+            if not ok_new or target_path is None:
+                return name_or_err
+            if (target_path / ".git").exists():
+                matched = (name_or_err, target_path)
+            else:
+                repo_name = name_or_err
+                repo_path_str = str(target_path)
+                scope = f"new:{repo_name}"
+                needs_approval_offer = True
+                pending_create_if_missing = True
+                prompt_body = (
+                    f"{system}"
+                    + NEW_PROJECT_PLAN_APPENDIX.format(repo_name=repo_name, target_path=repo_path_str)
+                    + f"\n\n{user_prompt}"
+                )
     if matched:
         repo_name, repo_path = matched
         add_dir = _safe_readonly_add_dir(repo_name, repo_path)
@@ -1555,12 +1825,14 @@ def run_agy_linked(
                 "agent": "antigravity",
                 "repo_name": repo_name,
                 "repo_path": repo_path_str,
+                "create_if_missing": pending_create_if_missing,
                 "user_prompt": user_prompt,
                 "original_request": joined_request,
             },
             pending_file=pending_file,
         )
-        reply_text = reply_text + _approval_banner("Antigravity", repo_name)
+        banner_label = f"{repo_name} · 새 프로젝트" if pending_create_if_missing else repo_name
+        reply_text = reply_text + _approval_banner("Antigravity", banner_label)
     elif repo_name:
         reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
 

@@ -833,3 +833,163 @@ def test_coding_toggle_never_wraps_a_reply_the_bridge_understands():
     for r in replies:
         if r not in runner_words:
             assert any(p.match(r) for p in bridge_res), r
+
+
+def test_new_project_name_validation_blocks_traversal_and_reserved():
+    for bad in ("", "../pwn", "a/b", "a\\b", ".ssh", ".env", "vault", "node_modules", "-bad", "한글앱", "a b"):
+        ok, _msg = bridge.validate_new_project_name(bad)
+        assert not ok, f"should reject {bad!r}"
+    for good in ("my-memo-app", "Demo_App2", "v1.2-tool"):
+        ok, clean = bridge.validate_new_project_name(f"  {good}  ")
+        assert ok and clean == good
+
+
+def test_muse_coding_division_new_project_plan_and_owner_approval(tmp_path: Path):
+    repos_root = tmp_path / "repos"
+    repos_root.mkdir()
+    pending_file = tmp_path / "pending.json"
+    c_sessions = tmp_path / "c_sess.json"
+    a_sessions = tmp_path / "a_sess.json"
+
+    c_dir = tmp_path / "c_bin"
+    a_dir = tmp_path / "a_bin"
+    c_dir.mkdir()
+    a_dir.mkdir()
+    fake_claude, _ = _make_fake_claude(c_dir, mode="edit_file")
+    fake_agy, _ = _make_fake_agy(a_dir, mode="edit_file")
+
+    muse_to_claude = {
+        "id": "div1", "source": "claude", "room": "default", "session_id": "s-div",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@Claude [코딩분업] [새프로젝트:memo-app] 백엔드 API와 데이터 모델 담당해줘"],
+    }
+    muse_to_agy = {
+        "id": "div2", "source": "antigravity", "room": "default", "session_id": "s-div",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@Antigravity [코딩분업] [새프로젝트:memo-app] 프론트 UI와 스타일 담당해줘"],
+    }
+
+    c_plan = bridge.run_claude_linked(
+        str(fake_claude), muse_to_claude, "SYS", "CLAUDE_PLAN_PROMPT",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=c_sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "c-wd",
+    )
+    a_plan = bridge.run_agy_linked(
+        str(fake_agy), muse_to_agy, "SYS", "AGY_PLAN_PROMPT",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=a_sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "a-wd",
+    )
+    assert "⚡ **로컬 작업 승인 대기**" in c_plan and "새 프로젝트" in c_plan
+    assert "⚡ **로컬 작업 승인 대기**" in a_plan and "새 프로젝트" in a_plan
+    target_repo = repos_root / "memo-app"
+    assert not target_repo.exists()
+
+    muse_approve = {
+        "id": "div3", "source": "claude", "room": "default", "session_id": "s-div",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@전체 승인"],
+    }
+    blocked = bridge.run_claude_linked(
+        str(fake_claude), muse_approve, "SYS", "NOPE",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=c_sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "c-wd",
+    )
+    assert "대표님이 직접 확인해 주셔야" in blocked
+    assert not target_repo.exists()
+
+    owner_approve_c = {
+        "id": "div4c", "source": "claude", "room": "default", "session_id": "s-div",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@전체 승인"],
+    }
+    owner_approve_a = {
+        "id": "div4a", "source": "antigravity", "room": "default", "session_id": "s-div",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@전체 승인"],
+    }
+    c_work = bridge.run_claude_linked(
+        str(fake_claude), owner_approve_c, "SYS", "OK",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=c_sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "c-wd",
+    )
+    assert "🆕 새 로컬 프로젝트 생성" in c_work
+    assert (target_repo / ".git").is_dir()
+    branch_after_c = subprocess.check_output(
+        ["git", "-C", str(target_repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True
+    ).strip()
+    assert branch_after_c.startswith("ai-office/")
+
+    a_work = bridge.run_agy_linked(
+        str(fake_agy), owner_approve_a, "SYS", "OK",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=a_sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "a-wd",
+    )
+    assert "🚀 **PR 올리기 대기**" in a_work
+    branch_after_a = subprocess.check_output(
+        ["git", "-C", str(target_repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True
+    ).strip()
+    assert branch_after_a == branch_after_c
+
+    ok_pub, msg_pub, url_pub = bridge.publish_work_branch(target_repo, "memo-app", branch_after_a, "초기 구현")
+    assert ok_pub is True
+    assert url_pub is None
+    assert "origin" in msg_pub and "커밋했습니다" in msg_pub
+
+
+def test_direct_work_new_project_and_guest_room_block(tmp_path: Path):
+    repos_root = tmp_path / "repos"
+    repos_root.mkdir()
+    c_dir = tmp_path / "c_bin"
+    c_dir.mkdir()
+    fake_claude, _ = _make_fake_claude(c_dir, mode="edit_file")
+    pending_file = tmp_path / "p.json"
+
+    occupied = repos_root / "occupied-dir"
+    occupied.mkdir()
+    (occupied / "important.txt").write_text("keep", encoding="utf-8")
+    ok_occ, msg_occ = bridge.ensure_new_project_repo("occupied-dir", occupied)
+    assert not ok_occ and "git 저장소가 아니어서" in msg_occ
+
+    guest_plan = {
+        "id": "gw1", "source": "claude", "room": "guest-room", "session_id": "s-g",
+        "is_owner_direct": False, "answer_senders": ["muse"],
+        "answer_to": ["@Claude [코딩분업] [새프로젝트:guest-app] 설계해줘"],
+    }
+    out_guest = bridge.run_claude_linked(
+        str(fake_claude), guest_plan, "SYS", "GUEST_PLAN",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=tmp_path / "gs.json",
+        pending_file=pending_file, chat_workdir=tmp_path / "wd",
+    )
+    assert "로컬 작업 승인 대기" not in out_guest
+    assert bridge.get_pending_work(bridge.pending_work_key(guest_plan, "claude"), pending_file=pending_file) is None
+    assert not (repos_root / "guest-app").exists()
+
+    item = {
+        "id": "dir1", "source": "claude", "room": "default", "session_id": "s-dir",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@Claude [작업] [새프로젝트:fresh-tool] 기본 구조 만들어줘"],
+    }
+    out = bridge.run_claude_linked(
+        str(fake_claude), item, "SYS", "MAKE_IT",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root],
+        sessions_file=tmp_path / "s.json",
+        pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "🆕 새 로컬 프로젝트 생성" in out
+    assert (repos_root / "fresh-tool" / ".git").is_dir()
+
+
+def test_muse_persona_includes_coding_division_protocol():
+    muse = responder.PERSONAS["muse"]
+    assert "[코딩분업]" in muse
+    assert "@Claude" in muse and "@Antigravity" in muse
+    assert "[새프로젝트:이름]" in muse
+    assert "절대 `[작업]` 태그는 쓰지 마라" in muse
