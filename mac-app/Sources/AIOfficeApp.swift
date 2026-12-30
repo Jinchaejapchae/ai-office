@@ -1492,9 +1492,31 @@ final class OfficeStore: ObservableObject {
     @Published var previewAttachmentID: String? = nil
     @Published var isLoadingPreview: Bool = false
 
-    // Code Bridge Quick Bar (비서 구분 없이 승인 후 작업 / [작업] 즉시 선택)
+    enum CodingTargetMode: String, CaseIterable, Identifiable {
+        case museTeam = "muse_team"
+        case claude = "claude"
+        case antigravity = "antigravity"
+
+        var id: String { rawValue }
+        var shortLabel: String {
+            switch self {
+            case .museTeam: return "🤝 뮤즈 분업"
+            case .claude: return "Claude"
+            case .antigravity: return "Antigravity"
+            }
+        }
+    }
+
+    // Code Bridge Quick Bar (기본 담당: 뮤즈 분업 · 새 프로젝트 자동 생성 지원)
     @Published var bridgeWorkMode: Bool = UserDefaults.standard.bool(forKey: "ai_office_bridge_work_mode")
-    @Published var bridgeSelectedRepo: String = ""
+    @Published var bridgeTargetMode: CodingTargetMode = CodingTargetMode(
+        rawValue: UserDefaults.standard.string(forKey: "ai_office_bridge_target") ?? "muse_team"
+    ) ?? .museTeam
+    @Published var bridgeSelectedRepo: String = UserDefaults.standard.string(forKey: "ai_office_bridge_repo") ?? ""
+    @Published var bridgeIsNewProject: Bool = UserDefaults.standard.bool(forKey: "ai_office_bridge_is_new_project")
+    @Published var showNewProjectSheet: Bool = false
+    @Published var newProjectNameInput: String = ""
+    @Published var newProjectNameError: String = ""
     @Published var localRepos: [String] = []
     @Published var themePreset: OfficeThemePreset = OfficeThemePreset(
         rawValue: UserDefaults.standard.string(forKey: "ai_office_theme_preset") ?? "apple"
@@ -2436,6 +2458,48 @@ final class OfficeStore: ObservableObject {
         UserDefaults.standard.set(workMode, forKey: "ai_office_bridge_work_mode")
     }
 
+    func setBridgeTargetMode(_ target: CodingTargetMode) {
+        bridgeTargetMode = target
+        UserDefaults.standard.set(target.rawValue, forKey: "ai_office_bridge_target")
+    }
+
+    func selectExistingBridgeRepo(_ repo: String) {
+        bridgeSelectedRepo = repo
+        bridgeIsNewProject = false
+        UserDefaults.standard.set(repo, forKey: "ai_office_bridge_repo")
+        UserDefaults.standard.set(false, forKey: "ai_office_bridge_is_new_project")
+    }
+
+    func commitNewProjectSelection() {
+        let clean = newProjectNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validRe = try? NSRegularExpression(pattern: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: [])
+        let ns = clean as NSString
+        let ok = validRe?.firstMatch(in: clean, range: NSRange(location: 0, length: ns.length)) != nil && !clean.contains("..")
+        guard ok else {
+            newProjectNameError = "영문·숫자로 시작하고 영문·숫자·-·_·.만 1~64자로 입력해 주세요."
+            return
+        }
+        bridgeSelectedRepo = clean
+        bridgeIsNewProject = true
+        UserDefaults.standard.set(clean, forKey: "ai_office_bridge_repo")
+        UserDefaults.standard.set(true, forKey: "ai_office_bridge_is_new_project")
+        newProjectNameError = ""
+        showNewProjectSheet = false
+        showBanner("✨ 새 프로젝트 '\(clean)' 선택됨 — 지시 후 승인하시면 로컬 git 저장소가 자동 생성됩니다.")
+    }
+
+    var bridgeRepoDisplayLabel: String {
+        let repo = bridgeSelectedRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        if repo.isEmpty { return "저장소" }
+        return bridgeIsNewProject ? "✨ 새: \(repo)" : repo
+    }
+
+    var bridgeRepoMessageTag: String {
+        let repo = bridgeSelectedRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        if repo.isEmpty { return "" }
+        return bridgeIsNewProject ? "[새프로젝트:\(repo)]" : repo
+    }
+
     func applyCodeBridgePrefix(repo overrideRepo: String? = nil) {
         let targetRepo = (overrideRepo ?? bridgeSelectedRepo).trimmingCharacters(in: .whitespacesAndNewlines)
         if let overrideRepo, !overrideRepo.isEmpty {
@@ -3193,7 +3257,7 @@ final class OfficeStore: ObservableObject {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard bridgeWorkMode, !trimmed.isEmpty else { return trimmed }
         if let taggedRe = try? NSRegularExpression(
-            pattern: #"(?:^|\s)(?:\[작업\]|\[task\]|\[코딩\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?:\s|$)"#,
+            pattern: #"(?:^|\s)(?:\[작업\]|\[task\]|\[코딩\]|\[코딩분업\]|\[분업코딩\]|\[coding-team\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?:\s|$)"#,
             options: [.caseInsensitive]
         ) {
             let ns = trimmed as NSString
@@ -3210,20 +3274,33 @@ final class OfficeStore: ObservableObject {
                 return trimmed
             }
         }
-        let repo = bridgeSelectedRepo.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tag = repo.isEmpty ? "[작업]" : "[작업] \(repo)"
+        let repoTag = bridgeRepoMessageTag
+        let workTag = repoTag.isEmpty ? "[작업]" : "[작업] \(repoTag)"
+        let divTag = repoTag.isEmpty ? "[코딩분업]" : "[코딩분업] \(repoTag)"
         if let mentionRe = try? NSRegularExpression(pattern: #"^(@\S+)\s+([\s\S]*)$"#, options: []) {
             let ns = trimmed as NSString
             if let m = mentionRe.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
                let r1 = Range(m.range(at: 1), in: trimmed),
                let r2 = Range(m.range(at: 2), in: trimmed) {
-                return "\(trimmed[r1]) \(tag) \(String(trimmed[r2]).trimmingCharacters(in: .whitespaces))"
+                let who = String(trimmed[r1])
+                let body = String(trimmed[r2]).trimmingCharacters(in: .whitespaces)
+                if who.lowercased() == "@뮤즈" || who.lowercased() == "@muse" {
+                    return "\(who) \(divTag) \(body)"
+                }
+                return "\(who) \(workTag) \(body)"
             }
         }
         if chatMode == .oneOnOne && (oneOnOneTarget == "claude" || oneOnOneTarget == "antigravity") {
-            return "\(tag) \(trimmed)"
+            return "\(workTag) \(trimmed)"
         }
-        return "@Claude \(tag) \(trimmed)"
+        switch bridgeTargetMode {
+        case .museTeam:
+            return "@뮤즈 \(divTag) \(trimmed)"
+        case .claude:
+            return "@Claude \(workTag) \(trimmed)"
+        case .antigravity:
+            return "@Antigravity \(workTag) \(trimmed)"
+        }
     }
 
     @discardableResult
@@ -5923,6 +6000,35 @@ struct ContentView: View {
             .padding(20)
             .frame(width: 340)
         }
+        .sheet(isPresented: $store.showNewProjectSheet) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("✨ 새 로컬 프로젝트 만들기")
+                    .font(.headline)
+                Text("영문·숫자·-·_로 이름을 입력하면 지시 후 승인 시 로컬 git 저장소가 자동 생성됩니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("예: my-memo-app", text: $store.newProjectNameInput)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { store.commitNewProjectSelection() }
+                if !store.newProjectNameError.isEmpty {
+                    Text(store.newProjectNameError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                HStack {
+                    Spacer()
+                    Button("취소") {
+                        store.newProjectNameError = ""
+                        store.showNewProjectSheet = false
+                    }
+                    Button("선택") { store.commitNewProjectSelection() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.newProjectNameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(20)
+            .frame(width: 360)
+        }
         .sheet(isPresented: $store.needsAPIKey) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("AI 비서실 공유 키 입력")
@@ -6078,10 +6184,12 @@ struct ContentView: View {
                 withAnimation(OfficeMotion.fast) {
                     store.setBridgeWorkMode(!store.bridgeWorkMode)
                 }
-                let repoName = store.bridgeSelectedRepo.isEmpty ? "기본 저장소" : store.bridgeSelectedRepo
+                let repoDisp = store.bridgeRepoDisplayLabel
                 store.showBanner(
                     store.bridgeWorkMode
-                        ? "💻 코딩 작업모드 ON (\(repoName)) — 메시지를 보내면 전용 브랜치에서 바로 작업해요."
+                        ? (store.bridgeTargetMode == .museTeam
+                            ? "🤝 코딩 분업 ON (\(repoDisp)) — 뮤즈가 Claude·Antigravity 역할을 나눠 계획을 제안해요."
+                            : "💻 코딩 작업모드 ON (\(store.bridgeTargetMode.shortLabel) · \(repoDisp)) — 전용 브랜치에서 바로 작업해요.")
                         : "코딩 작업모드 OFF — 일반 대화로 돌아왔어요."
                 )
             } label: {
@@ -6109,28 +6217,29 @@ struct ContentView: View {
                 .foregroundStyle(store.bridgeWorkMode ? Color.white : Color.primary)
             }
             .buttonStyle(.plain)
-            .help("켜면 메시지 전송 시 선택한 저장소의 코딩 작업모드([작업])로 자동 실행됩니다")
+            .help("켜면 메시지 전송 시 뮤즈 분업 또는 선택한 비서로 코딩 모드가 자동 실행됩니다")
 
             if store.bridgeWorkMode {
                 Menu {
-                    if store.localRepos.isEmpty {
-                        Text("감지된 로컬 git 저장소 없음")
-                    } else {
-                        ForEach(store.localRepos, id: \.self) { repo in
-                            Button {
-                                store.bridgeSelectedRepo = repo
-                            } label: {
-                                if store.bridgeSelectedRepo == repo {
-                                    Label(repo, systemImage: "checkmark")
-                                } else {
-                                    Text(repo)
-                                }
+                    ForEach(OfficeStore.CodingTargetMode.allCases) { target in
+                        Button {
+                            store.setBridgeTargetMode(target)
+                            store.showBanner(
+                                target == .museTeam
+                                    ? "🤝 코딩 담당: 뮤즈 분업 (\(store.bridgeRepoDisplayLabel))"
+                                    : "💻 코딩 담당: \(target.shortLabel) (\(store.bridgeRepoDisplayLabel))"
+                            )
+                        } label: {
+                            if store.bridgeTargetMode == target {
+                                Label(target.shortLabel, systemImage: "checkmark")
+                            } else {
+                                Text(target.shortLabel)
                             }
                         }
                     }
                 } label: {
                     HStack(spacing: 3) {
-                        Text(store.bridgeSelectedRepo.isEmpty ? "저장소" : store.bridgeSelectedRepo)
+                        Text(store.bridgeTargetMode.shortLabel)
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
@@ -6144,7 +6253,53 @@ struct ContentView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help("코딩 작업 대상 저장소 선택")
+                .help("코딩 담당 선택 (기본: 뮤즈 분업)")
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+
+                Menu {
+                    if store.localRepos.isEmpty {
+                        Text("감지된 로컬 git 저장소 없음")
+                    } else {
+                        ForEach(store.localRepos, id: \.self) { repo in
+                            Button {
+                                store.selectExistingBridgeRepo(repo)
+                            } label: {
+                                if !store.bridgeIsNewProject && store.bridgeSelectedRepo == repo {
+                                    Label(repo, systemImage: "checkmark")
+                                } else {
+                                    Text(repo)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        store.newProjectNameInput = store.bridgeIsNewProject ? store.bridgeSelectedRepo : ""
+                        store.newProjectNameError = ""
+                        store.showNewProjectSheet = true
+                    } label: {
+                        Label("✨ + 새 프로젝트 만들기…", systemImage: "folder.badge.plus")
+                    }
+                    Button("저장소 목록 새로고침") {
+                        store.refreshLocalBridgeState(force: true)
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(store.bridgeRepoDisplayLabel)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1))
+                    .foregroundStyle(Color.accentColor)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("코딩 대상 저장소 또는 새 프로젝트 선택")
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
         }

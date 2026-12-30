@@ -1173,7 +1173,7 @@ struct ComposerBarView: View {
 
                 TextField(
                     store.bridgeWorkMode
-                        ? "코딩 지시를 입력하세요 (\(store.bridgeSelectedRepo.isEmpty ? "기본 저장소" : store.bridgeSelectedRepo) 전용 브랜치 · 끄려면 Coding 클릭)"
+                        ? "\(store.bridgeTargetMode.shortLabel) · \(store.bridgeRepoDisplayLabel) — 코딩 지시를 입력하세요 (끄려면 Coding 클릭)"
                         : "지시를 입력하세요 (@전체 또는 @연결된 비서, 방향키로 선택)",
                     text: $composer.draft,
                     axis: .vertical
