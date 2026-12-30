@@ -6167,10 +6167,21 @@ struct ContentView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // 연결 상태 · 빠른 멘션 바 + Coding ON/OFF 토글을 입력창 바로 위로 배치 (웹앱과 통일)
-            HStack(alignment: .center, spacing: 8) {
+            // 입력창 바로 위 간소화 1줄 툴바: [모델 >] + [Coding ON > 뮤즈 분업 > 저장소]
+            HStack(alignment: .center, spacing: 6) {
                 activeAgentsStrip
+                Spacer(minLength: 6)
                 codingToggleStrip
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+            .background(.bar)
+            .onChange(of: !store.pendingItems.isEmpty || store.isSending) { _, busyNow in
+                DockIconAnimator.shared.setBusy(busyNow)
+            }
+            .onDisappear {
+                DockIconAnimator.shared.setBusy(false)
             }
 
             ComposerBarView(composer: store.composerState)
@@ -6179,7 +6190,7 @@ struct ContentView: View {
     }
 
     private var codingToggleStrip: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             Button {
                 withAnimation(OfficeMotion.fast) {
                     store.setBridgeWorkMode(!store.bridgeWorkMode)
@@ -6217,9 +6228,15 @@ struct ContentView: View {
                 .foregroundStyle(store.bridgeWorkMode ? Color.white : Color.primary)
             }
             .buttonStyle(.plain)
+            .fixedSize()
             .help("켜면 메시지 전송 시 뮤즈 분업 또는 선택한 비서로 코딩 모드가 자동 실행됩니다")
 
             if store.bridgeWorkMode {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .transition(.opacity)
+
                 Menu {
                     ForEach(OfficeStore.CodingTargetMode.allCases) { target in
                         Button {
@@ -6243,18 +6260,25 @@ struct ContentView: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1))
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.38), lineWidth: 1))
                     .foregroundStyle(Color.accentColor)
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
                 .help("코딩 담당 선택 (기본: 뮤즈 분업)")
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .transition(.opacity)
 
                 Menu {
                     if store.localRepos.isEmpty {
@@ -6289,92 +6313,90 @@ struct ContentView: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1))
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.38), lineWidth: 1))
                     .foregroundStyle(Color.accentColor)
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
                 .help("코딩 대상 저장소 또는 새 프로젝트 선택")
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
         }
-        .padding(.trailing, 14)
-        .padding(.top, 6)
-        .padding(.bottom, 2)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var activeAgentsStrip: some View {
         let agents = store.activeDisplayAgents
         let pendingSources = Set(store.pendingItems.map { $0.source })
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(agents) { agent in
-                    let isBusy = pendingSources.contains(agent.id)
-                    let connected = store.isAgentConnected(agent.id) || isBusy
-                    let dotColor: Color = isBusy ? .orange : (connected ? .green : .secondary.opacity(0.55))
-                    HStack(spacing: 5) {
+        let connectedAgents = agents.filter { store.isAgentConnected($0.id) || pendingSources.contains($0.id) }
+        let offlineAgents = agents.filter { !store.isAgentConnected($0.id) && !pendingSources.contains($0.id) }
+        let anyBusy = !pendingSources.isEmpty
+        let summaryDot: Color = anyBusy ? .orange : (!connectedAgents.isEmpty ? .green : .secondary.opacity(0.55))
+        return Menu {
+            if !connectedAgents.isEmpty {
+                Section("연결된 모델 (클릭 시 @멘션)") {
+                    ForEach(connectedAgents) { agent in
+                        let isBusy = pendingSources.contains(agent.id)
                         Button {
-                            if connected {
-                                store.insertMention(for: agent.id)
-                            } else {
-                                store.promptConnectAgent(agent.id)
-                            }
+                            store.insertMention(for: agent.id)
                         } label: {
-                            HStack(spacing: 5) {
-                                AgentAvatarBadge(source: agent.id, size: 18, isBusy: isBusy)
-                                Circle()
-                                    .fill(dotColor)
-                                    .frame(width: 6, height: 6)
-                                Text(agent.displayName)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(connected ? .primary : .secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .help(connected ? "\(agent.displayName) 호출하기 (@멘션 입력)" : "\(agent.displayName) 미연결 — 클릭해 연결 설정 열기")
-
-                        if !connected {
-                            Button("연결") {
-                                store.promptConnectAgent(agent.id)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
-                            .help("\(agent.displayName) 로그인 · 연결 설정 열기")
+                            Text(isBusy ? "🟠 \(agent.displayName) · 작업 중" : "🟢 \(agent.displayName)")
                         }
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(isBusy ? agent.accent.opacity(0.14) : Color.primary.opacity(0.045))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(agent.accent.opacity(isBusy ? 0.45 : (connected ? 0.18 : 0.08)), lineWidth: 1)
-                    )
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 6)
-            .padding(.bottom, 2)
+            if !offlineAgents.isEmpty {
+                if !connectedAgents.isEmpty {
+                    Divider()
+                }
+                Section("미연결 모델 (클릭 시 연결)") {
+                    ForEach(offlineAgents) { agent in
+                        Button {
+                            store.promptConnectAgent(agent.id)
+                        } label: {
+                            Text("⚪️ \(agent.displayName) · 연결하기")
+                        }
+                    }
+                }
+            }
+            if agents.isEmpty {
+                Text("표시할 모델이 없습니다")
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(summaryDot)
+                    .frame(width: 6, height: 6)
+                Text(connectedAgents.isEmpty ? "모델" : "모델 \(connectedAgents.count)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(anyBusy ? Color.orange.opacity(0.12) : Color.primary.opacity(0.055))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(anyBusy ? Color.orange.opacity(0.4) : Color.primary.opacity(0.14), lineWidth: 1)
+            )
         }
-        .onChange(of: !store.pendingItems.isEmpty || store.isSending) { _, busyNow in
-            DockIconAnimator.shared.setBusy(busyNow)
-        }
-        .onDisappear {
-            DockIconAnimator.shared.setBusy(false)
-        }
-        .background(.bar)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("연결된 모델 목록 보기 · 클릭해 @멘션 또는 연결 설정")
     }
 
 
