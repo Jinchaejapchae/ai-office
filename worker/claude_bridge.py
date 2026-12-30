@@ -65,7 +65,7 @@ _SESSIONS_LOCK = threading.Lock()
 _PENDING_LOCK = threading.Lock()
 
 WORK_TRIGGER_RE = re.compile(
-    r"(?:^|\s)(?:\[작업\]|\[task\]|/작업|/work|작업모드\s*:)(?:\s|$)",
+    r"(?:^|\s)(?:\[작업\]|\[task\]|\[코딩\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?:\s|$)",
     re.IGNORECASE,
 )
 

@@ -1149,3 +1149,11 @@ def test_dynamic_owner_nickname_overrides_prompt_and_history():
     assert "[현재 사용자 호칭: 루나님" in u
 
 
+
+
+def test_rule10_empirical_and_falsification_included_for_all_assistants():
+    for agent in ("muse", "gemini", "claude", "antigravity", "gpt"):
+        prompt = responder.system_prompt(agent, must_answer=True, room="lee")
+        assert "1차 출처" in prompt
+        assert "반증 조건" in prompt
+        assert "확인 불가" in prompt

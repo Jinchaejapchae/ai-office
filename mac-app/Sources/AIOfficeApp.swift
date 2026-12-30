@@ -798,6 +798,46 @@ enum AgentLogoStore {
 struct AgentAvatarBadge: View {
     let source: String
     var size: CGFloat = 22
+    var isBusy: Bool = false
+
+    @State private var isHovered: Bool = false
+    @State private var pulsePhase: Bool = false
+    @State private var spinPhase: Bool = false
+
+    private var busyOffsetY: CGFloat {
+        guard isBusy && pulsePhase else { return 0 }
+        switch source {
+        case "muse": return -3.0
+        case "antigravity": return -3.5
+        case "gpt": return 0
+        default: return -2.0
+        }
+    }
+
+    private var busyRotation: Double {
+        if isBusy {
+            switch source {
+            case "muse": return pulsePhase ? 7.0 : -6.0
+            case "gemini": return pulsePhase ? 14.0 : 0.0
+            case "claude": return pulsePhase ? 11.0 : -11.0
+            case "antigravity": return pulsePhase ? -5.0 : 3.0
+            case "gpt": return 0.0
+            default: return pulsePhase ? 5.0 : -5.0
+            }
+        }
+        return isHovered ? -6.0 : 0.0
+    }
+
+    private var busyScale: CGFloat {
+        if isBusy {
+            switch source {
+            case "gemini": return pulsePhase ? 1.11 : 1.0
+            case "muse", "claude": return pulsePhase ? 1.08 : 0.98
+            default: return pulsePhase ? 1.06 : 1.0
+            }
+        }
+        return isHovered ? 1.12 : 1.0
+    }
 
     var body: some View {
         let accent = OfficeCatalog.accent(for: source)
@@ -807,13 +847,14 @@ struct AgentAvatarBadge: View {
             if isFullBleed {
                 Circle().fill(Color.clear)
             } else {
-                Circle().fill(accent.opacity(0.14))
+                Circle().fill(accent.opacity(isBusy ? 0.22 : 0.14))
             }
             if let img {
                 Image(nsImage: img)
                     .resizable()
                     .aspectRatio(contentMode: isFullBleed ? .fill : .fit)
                     .frame(width: isFullBleed ? size : size * 0.68, height: isFullBleed ? size : size * 0.68)
+                    .rotationEffect(.degrees(isBusy && source == "gpt" && spinPhase ? 360 : 0))
             } else {
                 Circle()
                     .fill(accent)
@@ -823,8 +864,143 @@ struct AgentAvatarBadge: View {
         .frame(width: size, height: size)
         .clipShape(Circle())
         .overlay(
-            Circle().strokeBorder(accent.opacity(0.38), lineWidth: 1.2)
+            Circle().strokeBorder(accent.opacity(isBusy ? 0.65 : 0.38), lineWidth: isBusy ? 1.6 : 1.2)
         )
+        .scaleEffect(busyScale)
+        .rotationEffect(.degrees(busyRotation))
+        .offset(y: busyOffsetY)
+        .onHover { hovering in
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.62)) {
+                isHovered = hovering
+            }
+        }
+        .onAppear {
+            if isBusy { startBusyMotion() }
+        }
+        .onChange(of: isBusy) { _, nowBusy in
+            if nowBusy {
+                startBusyMotion()
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    pulsePhase = false
+                    spinPhase = false
+                }
+            }
+        }
+    }
+
+    private func startBusyMotion() {
+        pulsePhase = false
+        spinPhase = false
+        if source == "gpt" {
+            withAnimation(.linear(duration: 2.8).repeatForever(autoreverses: false)) {
+                spinPhase = true
+            }
+        } else {
+            let duration: Double = (source == "muse") ? 0.55 : (source == "antigravity" ? 0.75 : 0.80)
+            withAnimation(.easeInOut(duration: duration).repeatForever(autoreverses: true)) {
+                pulsePhase = true
+            }
+        }
+    }
+}
+
+private final class DockTileLiveView: NSView {
+    var baseIcon: NSImage?
+    var phase: Int = 0
+    var active: Bool = false
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        dirtyRect.fill()
+        guard let icon = baseIcon else { return }
+
+        let bounds = self.bounds
+        let t = Double(phase) * (.pi / 3.0)
+        let bobY: CGFloat = active ? CGFloat(sin(t) * 5.0) : 0
+        let angleDeg: CGFloat = active ? CGFloat(sin(t * 0.5) * 5.5) : 0
+        let scale: CGFloat = active ? CGFloat(1.0 + sin(t) * 0.03) : 1.0
+
+        NSGraphicsContext.saveGraphicsState()
+        let transform = NSAffineTransform()
+        transform.translateX(by: bounds.midX, yBy: bounds.midY + bobY)
+        transform.rotate(byDegrees: angleDeg)
+        transform.scale(by: scale)
+        transform.translateX(by: -bounds.midX, yBy: -bounds.midY)
+        transform.concat()
+
+        let inset: CGFloat = active ? 8 : 2
+        let drawRect = bounds.insetBy(dx: inset, dy: inset)
+        icon.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+
+        if active {
+            let dotSize: CGFloat = max(20, bounds.width * 0.22)
+            let dotRect = NSRect(x: bounds.width - dotSize - 10, y: 10, width: dotSize, height: dotSize)
+            let halo = NSBezierPath(ovalIn: dotRect.insetBy(dx: -3, dy: -3))
+            NSColor.white.withAlphaComponent(0.92).setFill()
+            halo.fill()
+            let dot = NSBezierPath(ovalIn: dotRect)
+            let pulseAlpha: CGFloat = 0.72 + CGFloat((sin(t) + 1.0) * 0.14)
+            NSColor.systemGreen.withAlphaComponent(pulseAlpha).setFill()
+            dot.fill()
+        }
+    }
+}
+
+@MainActor
+final class DockIconAnimator {
+    static let shared = DockIconAnimator()
+
+    private var timer: Timer?
+    private var liveView: DockTileLiveView?
+    private var isBusy: Bool = false
+
+    func setBusy(_ busy: Bool) {
+        let wasBusy = isBusy
+        isBusy = busy
+        if busy {
+            startAnimating()
+        } else {
+            stopAnimating()
+            if wasBusy && !NSApp.isActive {
+                NSApp.requestUserAttention(.informationalRequest)
+            }
+        }
+    }
+
+    private func startAnimating() {
+        if liveView == nil {
+            let view = DockTileLiveView(frame: NSRect(x: 0, y: 0, width: 128, height: 128))
+            view.baseIcon = NSApp.applicationIconImage
+            liveView = view
+        }
+        guard let view = liveView else { return }
+        view.active = true
+        NSApp.dockTile.contentView = view
+        NSApp.dockTile.display()
+
+        guard timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let view = self.liveView, self.isBusy else { return }
+                view.phase = (view.phase + 1) % 24
+                view.needsDisplay = true
+                NSApp.dockTile.display()
+            }
+        }
+    }
+
+    private func stopAnimating() {
+        timer?.invalidate()
+        timer = nil
+        if let view = liveView {
+            view.active = false
+            view.phase = 0
+            view.needsDisplay = true
+        }
+        NSApp.dockTile.contentView = nil
+        NSApp.dockTile.display()
     }
 }
 
@@ -3009,11 +3185,49 @@ final class OfficeStore: ObservableObject {
         }
     }
 
+    private func formatOutgoingCodingMessage(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard bridgeWorkMode, !trimmed.isEmpty else { return trimmed }
+        if let taggedRe = try? NSRegularExpression(
+            pattern: #"(?:^|\s)(?:\[작업\]|\[task\]|\[코딩\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?:\s|$)"#,
+            options: [.caseInsensitive]
+        ) {
+            let ns = trimmed as NSString
+            if taggedRe.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil {
+                return trimmed
+            }
+        }
+        if let ctrlRe = try? NSRegularExpression(
+            pattern: #"^(?:(?:@\S+\s+)*(?:승인(?:해|해줘|합니다)?|진행(?:해|해줘)?|실행(?:해|해줘)?|올려(?:줘|주세요)?|푸시(?:해|해줘)?|머지(?:해|해줘)?|병합(?:해|해줘)?|취소(?:해|해줘)?|중단(?:해)?|유지(?:해|해줘)?|응|어|ㅇㅇ|ㅇㅋ|오케이|좋아|ok|okay|yes|no|go|approve|push|pr|merge|cancel|stop|keep))[!.~?\s]*$"#,
+            options: [.caseInsensitive]
+        ) {
+            let ns = trimmed as NSString
+            if ctrlRe.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil {
+                return trimmed
+            }
+        }
+        let repo = bridgeSelectedRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = repo.isEmpty ? "[작업]" : "[작업] \(repo)"
+        if let mentionRe = try? NSRegularExpression(pattern: #"^(@\S+)\s+([\s\S]*)$"#, options: []) {
+            let ns = trimmed as NSString
+            if let m = mentionRe.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+               let r1 = Range(m.range(at: 1), in: trimmed),
+               let r2 = Range(m.range(at: 2), in: trimmed) {
+                return "\(trimmed[r1]) \(tag) \(String(trimmed[r2]).trimmingCharacters(in: .whitespaces))"
+            }
+        }
+        if chatMode == .oneOnOne && (oneOnOneTarget == "claude" || oneOnOneTarget == "antigravity") {
+            return "\(tag) \(trimmed)"
+        }
+        return "@Claude \(tag) \(trimmed)"
+    }
+
     @discardableResult
     func sendMessage(draftText: String) async -> Bool {
-        let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !pendingAttachments.isEmpty else { return false }
+        let rawText = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawText.isEmpty || !pendingAttachments.isEmpty else { return false }
         guard !isSending else { return false }
+        let text = formatOutgoingCodingMessage(rawText)
 
         if chatMode == .meeting && selectedParticipants.isEmpty {
             errorMessage = "참가 비서를 한 명 이상 선택해 주세요."
@@ -3572,7 +3786,7 @@ struct AgentActivityTrayView: View {
 
                 HStack(spacing: -4) {
                     ForEach(uniqueAgents.prefix(3)) { item in
-                        AgentAvatarBadge(source: item.source, size: 16)
+                        AgentAvatarBadge(source: item.source, size: 16, isBusy: true)
                     }
                 }
 
@@ -5843,12 +6057,96 @@ struct ContentView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // 연결 상태 · 빠른 멘션 바를 입력창 바로 위로 배치 (웹앱과 통일)
-            activeAgentsStrip
+            // 연결 상태 · 빠른 멘션 바 + Coding ON/OFF 토글을 입력창 바로 위로 배치 (웹앱과 통일)
+            HStack(alignment: .center, spacing: 8) {
+                activeAgentsStrip
+                codingToggleStrip
+            }
 
             ComposerBarView(composer: store.composerState)
                 .environmentObject(store)
         }
+    }
+
+    private var codingToggleStrip: some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(OfficeMotion.fast) {
+                    store.setBridgeWorkMode(!store.bridgeWorkMode)
+                }
+                let repoName = store.bridgeSelectedRepo.isEmpty ? "기본 저장소" : store.bridgeSelectedRepo
+                store.showBanner(
+                    store.bridgeWorkMode
+                        ? "💻 코딩 작업모드 ON (\(repoName)) — 메시지를 보내면 전용 브랜치에서 바로 작업해요."
+                        : "코딩 작업모드 OFF — 일반 대화로 돌아왔어요."
+                )
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(store.bridgeWorkMode ? Color.green : Color.secondary.opacity(0.55))
+                        .frame(width: 6, height: 6)
+                    Text(store.bridgeWorkMode ? "Coding ON" : "Coding")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(store.bridgeWorkMode ? Color.accentColor : Color.primary.opacity(0.055))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            store.bridgeWorkMode ? Color.accentColor : Color.primary.opacity(0.14),
+                            lineWidth: 1
+                        )
+                )
+                .foregroundStyle(store.bridgeWorkMode ? Color.white : Color.primary)
+            }
+            .buttonStyle(.plain)
+            .help("켜면 메시지 전송 시 선택한 저장소의 코딩 작업모드([작업])로 자동 실행됩니다")
+
+            if store.bridgeWorkMode {
+                Menu {
+                    if store.localRepos.isEmpty {
+                        Text("감지된 로컬 git 저장소 없음")
+                    } else {
+                        ForEach(store.localRepos, id: \.self) { repo in
+                            Button {
+                                store.bridgeSelectedRepo = repo
+                            } label: {
+                                if store.bridgeSelectedRepo == repo {
+                                    Label(repo, systemImage: "checkmark")
+                                } else {
+                                    Text(repo)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(store.bridgeSelectedRepo.isEmpty ? "저장소" : store.bridgeSelectedRepo)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1))
+                    .foregroundStyle(Color.accentColor)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("코딩 작업 대상 저장소 선택")
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+        }
+        .padding(.trailing, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
     }
 
     private var activeAgentsStrip: some View {
@@ -5869,7 +6167,7 @@ struct ContentView: View {
                             }
                         } label: {
                             HStack(spacing: 5) {
-                                AgentAvatarBadge(source: agent.id, size: 18)
+                                AgentAvatarBadge(source: agent.id, size: 18, isBusy: isBusy)
                                 Circle()
                                     .fill(dotColor)
                                     .frame(width: 6, height: 6)
@@ -5910,6 +6208,12 @@ struct ContentView: View {
             .padding(.horizontal, 14)
             .padding(.top, 6)
             .padding(.bottom, 2)
+        }
+        .onChange(of: !store.pendingItems.isEmpty || store.isSending) { _, busyNow in
+            DockIconAnimator.shared.setBusy(busyNow)
+        }
+        .onDisappear {
+            DockIconAnimator.shared.setBusy(false)
         }
         .background(.bar)
     }

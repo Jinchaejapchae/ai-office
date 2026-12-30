@@ -736,3 +736,14 @@ def test_run_claude_linked_attaches_session_attachments_dir(tmp_path, monkeypatc
     )
     assert out == "사진을 직접 확인했습니다"
     assert "--add-dir" in captured[0] and str(sess_dir) in captured[0]
+
+
+def test_coding_shortcuts_trigger_work_mode():
+    for msg in (
+        "@클로드 /coding EarthCity 버그 고쳐줘",
+        "@클로드 /코딩 EarthCity 버그 고쳐줘",
+        "@안티그래비티 /code WatchList 시세 확인",
+        "@클로드 [코딩] Aether 테스트 추가",
+        "@안티그래비티 코딩모드: Claude-config 정리해줘",
+    ):
+        assert bridge.WORK_TRIGGER_RE.search(msg) is not None, msg
