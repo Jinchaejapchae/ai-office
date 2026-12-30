@@ -225,7 +225,7 @@ struct SkillsStorePaneView: View {
 
                             if let mcpCmd = item.mcp_command, !mcpCmd.isEmpty {
                                 Button {
-                                    if TerminalLauncher.runInTerminal(mcpCmd) {
+                                    if TerminalLauncher.confirmAndRun(mcpCmd, title: "이 MCP 설치 명령을 실행할까요?") == true {
                                         store.showBanner("터미널에서 MCP 서버 설치를 시작했습니다.")
                                     }
                                 } label: {

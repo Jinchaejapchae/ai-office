@@ -30,6 +30,27 @@ enum TerminalLauncher {
         }
     }
 
+    /// 비서가 쓴 명령처럼 남이 만든 명령은 실행 전에 전체 내용을 보여 주고 한 번 더 묻는다.
+    /// 조작된 답변(프롬프트 인젝션)이 한 번 클릭으로 맥에서 실행되지 않게 하려는 것.
+    @discardableResult
+    static func confirmAndRun(_ command: String, title: String = "이 명령을 터미널에서 실행할까요?") -> Bool? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        let shown = trimmed.count > 1500 ? String(trimmed.prefix(1500)) + "\n…(이하 생략, 전체는 복사해서 확인)" : trimmed
+        alert.informativeText = "비서가 쓴 명령이에요. 내용을 끝까지 읽고, 모르는 주소에서 받아 실행하거나(curl … | sh) "
+            + "키·비밀번호를 보내는 명령이면 실행하지 마세요.\n\n" + shown
+        alert.addButton(withTitle: "취소")
+        alert.addButton(withTitle: "실행")
+        // 기본(Enter) 버튼은 취소. 실행은 직접 눌러야 한다.
+        alert.buttons.first?.keyEquivalent = "\r"
+        alert.buttons.last?.keyEquivalent = ""
+        guard alert.runModal() == .alertSecondButtonReturn else { return nil }
+        return runInTerminal(trimmed)
+    }
+
     static func shSingleQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
@@ -153,10 +174,13 @@ struct CodeCardView: View {
 
                 if isShellBlock {
                     Button {
-                        if TerminalLauncher.runInTerminal(code) {
+                        switch TerminalLauncher.confirmAndRun(code) {
+                        case .some(true):
                             store.showBanner("터미널을 열어 명령을 실행했습니다.")
-                        } else {
+                        case .some(false):
                             store.showBanner("터미널을 열지 못했습니다.")
+                        case .none:
+                            break  // 사용자가 취소
                         }
                     } label: {
                         Label("터미널 실행", systemImage: "terminal")
@@ -167,7 +191,7 @@ struct CodeCardView: View {
                             .foregroundStyle(Color.accentColor)
                     }
                     .buttonStyle(SnappyPressButtonStyle(scale: 0.95, elevated: false))
-                    .help("macOS 터미널에서 바로 실행")
+                    .help("내용을 확인한 뒤 macOS 터미널에서 실행")
                 }
 
                 Button {
