@@ -1183,11 +1183,20 @@ struct ComposerBarView: View {
                     .lineLimit(1...5)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .strokeBorder(store.bridgeWorkMode ? Color.accentColor.opacity(0.65) : Color.clear, lineWidth: 1.5)
+                    .background(
+                        Color(nsColor: .controlBackgroundColor).opacity(0.95),
+                        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                     )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(
+                                store.bridgeWorkMode
+                                    ? Color.accentColor.opacity(0.68)
+                                    : Color.primary.opacity(0.12),
+                                lineWidth: store.bridgeWorkMode ? 1.5 : 1
+                            )
+                    )
+                    .shadow(color: Color.black.opacity(0.065), radius: 7, x: 0, y: 2)
                     .onChange(of: composer.draft) { _, newValue in
                         let curCount = composer.mentionCandidates(activeAgents: store.activeDisplayAgents, connectedIDs: store.connectedAgentIDs).count
                         if composer.mentionIndex >= curCount {

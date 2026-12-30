@@ -4731,17 +4731,55 @@ struct MessageRowView: View {
                         }
                     }
                 }
-                .padding(.horizontal, isOwner ? 13 : 0)
-                .padding(.vertical, isOwner ? 9 : 2)
-                .padding(.leading, isOwner ? 0 : 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(isOwner ? store.themePreset.accentColor(colorScheme).opacity(colorScheme == .dark ? 0.22 : 0.15) : Color.clear)
-                )
+                .padding(.horizontal, isOwner ? 13 : 13)
+                .padding(.vertical, isOwner ? 9 : 10)
+                .background {
+                    let accent = store.themePreset.accentColor(colorScheme)
+                    if isOwner {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        accent.opacity(colorScheme == .dark ? 0.28 : 0.18),
+                                        accent.opacity(colorScheme == .dark ? 0.18 : 0.12),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                    } else {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.92 : 0.96))
+                    }
+                }
                 .overlay(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .strokeBorder(isOwner ? store.themePreset.accentColor(colorScheme).opacity(0.32) : Color.clear, lineWidth: isOwner ? 1 : 0)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: isOwner
+                                    ? [
+                                        Color.white.opacity(colorScheme == .dark ? 0.28 : 0.72),
+                                        store.themePreset.accentColor(colorScheme).opacity(0.34),
+                                    ]
+                                    : [
+                                        Color.white.opacity(colorScheme == .dark ? 0.16 : 0.92),
+                                        Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08),
+                                    ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
                 )
+                .shadow(
+                    color: isOwner
+                        ? store.themePreset.accentColor(colorScheme).opacity(colorScheme == .dark ? 0.20 : 0.11)
+                        : Color.black.opacity(colorScheme == .dark ? 0.26 : 0.055),
+                    radius: isOwner ? 8 : 7,
+                    x: 0,
+                    y: 2.5
+                )
+                .padding(.leading, isOwner ? 0 : 28)
             }
             .frame(maxWidth: isOwner ? 580 : 720, alignment: isOwner ? .trailing : .leading)
 
@@ -4934,21 +4972,23 @@ struct SettingsPopoverView: View {
                                     .frame(width: 18)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(cat.title)
-                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .font(.system(size: 11.5, weight: .semibold))
                                         .lineLimit(1)
+                                        .minimumScaleFactor(0.86)
                                     Text(summaryText(for: cat))
-                                        .font(.system(size: 10.5))
+                                        .font(.system(size: 10))
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
+                                        .minimumScaleFactor(0.86)
                                 }
-                                Spacer(minLength: 4)
+                                Spacer(minLength: 2)
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.system(size: 9.5, weight: .bold))
                                     .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(hovered ? 0.85 : 0.55))
                                     .offset(x: selected ? 3 : (hovered ? 1.5 : 0))
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
                             .background {
                                 if selected {
                                     RoundedRectangle(cornerRadius: 9)
@@ -4982,19 +5022,22 @@ struct SettingsPopoverView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(8)
-                .frame(width: 214)
+                .frame(width: 218)
                 .background(Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025))
 
                 Divider()
 
                 // 오른쪽 세부 설정 패널 (메인 피드와 동일한 스프링 슬라이드 + 페이드 전환)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 7) {
                             Image(systemName: activeCategory.systemImage)
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(Color.accentColor)
                             Text(activeCategory.title)
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 13.5, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.88)
                         }
                         Divider()
 
@@ -5034,7 +5077,7 @@ struct SettingsPopoverView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 590, height: 430)
+        .frame(width: 664, height: 480)
         .onAppear {
             Task {
                 await store.loadAdminInvitedRooms()
@@ -5077,6 +5120,7 @@ struct SettingsPopoverView: View {
             Text("현재 비서 호칭: \(store.formattedOwnerCallName) · 닉네임을 변경하면 다음 답변부터 즉시 새 호칭으로 부릅니다.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
 
         Divider()
@@ -5213,8 +5257,10 @@ struct SettingsPopoverView: View {
                         }
                     } label: {
                         Text(mode.displayName)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.80)
+                            .padding(.horizontal, 4)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
                             .background {
@@ -5314,6 +5360,7 @@ struct SettingsPopoverView: View {
             Text("어느 비서와 대화하든 적용됩니다. 기본은 승인 후 작업이며 필요할 때 먼저 승인을 요청합니다.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -5332,10 +5379,12 @@ struct SettingsPopoverView: View {
                         }
                     } label: {
                         Text(m.displayName)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.80)
+                            .padding(.horizontal, 4)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
+                            .padding(.vertical, 6)
                             .background {
                                 if selected {
                                     RoundedRectangle(cornerRadius: 8)
@@ -5383,7 +5432,9 @@ struct SettingsPopoverView: View {
                             .frame(width: 10, height: 10)
                             .scaleEffect(selected ? 1.18 : 1.0)
                         Text(preset.displayName)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.88)
                         Spacer()
                         if selected {
                             Image(systemName: "checkmark.circle.fill")
@@ -5420,7 +5471,9 @@ struct SettingsPopoverView: View {
                         .foregroundStyle(Color.accentColor)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("비서별 로그인 · API 키 연결 설정")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.88)
                         Text("계정 로그인(CLI) · API 키 · 릴레이 지침 선택")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -5478,29 +5531,32 @@ struct SettingsPopoverView: View {
 
             Divider()
 
-            HStack(spacing: 8) {
-                Text("앱 버전 v\(store.currentAppVersion)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    Text("앱 버전 v\(store.currentAppVersion)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(store.isCheckingUpdate ? "확인 중..." : "업데이트 확인") {
+                        Task { await store.checkForAppUpdate(manual: true) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isCheckingUpdate || store.isUpdatingApp || store.isRollingBackApp)
+                }
                 if store.canRollbackToPreviousVersion, let meta = store.rollbackBackupMeta {
                     Button {
                         dismiss()
                         store.requestManualRollback()
                     } label: {
                         Label("이전 버전(v\(meta.previous_version)) 롤백", systemImage: "arrow.uturn.backward.circle")
+                            .font(.system(size: 11.5))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(store.isUpdatingApp || store.isRollingBackApp)
                     .help("업데이트 후 문제가 있을 때 바로 이전 정상 버전으로 되돌립니다.")
                 }
-                Button(store.isCheckingUpdate ? "확인 중..." : "업데이트 확인") {
-                    Task { await store.checkForAppUpdate(manual: true) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(store.isCheckingUpdate || store.isUpdatingApp || store.isRollingBackApp)
             }
 
             if store.canBuildFromLocalRepo {
@@ -5544,13 +5600,13 @@ struct SettingsPopoverView: View {
                 Image(systemName: checked ? "checkmark.square.fill" : "square")
                     .foregroundStyle(checked ? Color.accentColor : Color.secondary)
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.80)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 9)
                     .fill(
@@ -5587,13 +5643,13 @@ struct SettingsPopoverView: View {
                 Image(systemName: selected ? "largecircle.fill.circle" : "circle")
                     .foregroundStyle(selected ? Color.accentColor : Color.secondary)
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .minimumScaleFactor(0.80)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 9)
                     .fill(
@@ -5870,6 +5926,7 @@ struct ContentView: View {
     @State private var sessionsWidth: CGFloat = 225
     @State private var workspaceWidth: CGFloat = 440
     @State private var showModelPopover: Bool = false
+    @State private var showCodingPopover: Bool = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -6194,146 +6251,229 @@ struct ContentView: View {
     }
 
     private var codingToggleStrip: some View {
-        HStack(spacing: 5) {
-            Button {
-                withAnimation(OfficeMotion.fast) {
-                    store.setBridgeWorkMode(!store.bridgeWorkMode)
-                }
-                let repoDisp = store.bridgeRepoDisplayLabel
-                store.showBanner(
-                    store.bridgeWorkMode
-                        ? (store.bridgeTargetMode == .museTeam
-                            ? "🤝 코딩 분업 ON (\(repoDisp)) — 뮤즈가 Claude·Antigravity 역할을 나눠 계획을 제안해요."
-                            : "💻 코딩 작업모드 ON (\(store.bridgeTargetMode.shortLabel) · \(repoDisp)) — 전용 브랜치에서 바로 작업해요.")
-                        : "코딩 작업모드 OFF — 일반 대화로 돌아왔어요."
-                )
-            } label: {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(store.bridgeWorkMode ? Color.green : Color.secondary.opacity(0.55))
-                        .frame(width: 6, height: 6)
-                    Text(store.bridgeWorkMode ? "Coding ON" : "Coding")
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(store.bridgeWorkMode ? Color.accentColor : Color.primary.opacity(0.055))
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            store.bridgeWorkMode ? Color.accentColor : Color.primary.opacity(0.14),
-                            lineWidth: 1
-                        )
-                )
-                .foregroundStyle(store.bridgeWorkMode ? Color.white : Color.primary)
+        let repoDisp = store.bridgeRepoDisplayLabel
+        return Button {
+            showModelPopover = false
+            showCodingPopover.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(store.bridgeWorkMode ? Color.green : Color.secondary.opacity(0.55))
+                    .frame(width: 6, height: 6)
+                Text(store.bridgeWorkMode ? "Coding ON · \(repoDisp)" : "Coding")
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 195, alignment: .leading)
+                Image(systemName: showCodingPopover ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .opacity(store.bridgeWorkMode ? 0.85 : 0.6)
             }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("켜면 메시지 전송 시 뮤즈 분업 또는 선택한 비서로 코딩 모드가 자동 실행됩니다")
-
-            if store.bridgeWorkMode {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .transition(.opacity)
-
-                Menu {
-                    ForEach(OfficeStore.CodingTargetMode.allCases) { target in
-                        Button {
-                            store.setBridgeTargetMode(target)
-                            store.showBanner(
-                                target == .museTeam
-                                    ? "🤝 코딩 담당: 뮤즈 분업 (\(store.bridgeRepoDisplayLabel))"
-                                    : "💻 코딩 담당: \(target.shortLabel) (\(store.bridgeRepoDisplayLabel))"
-                            )
-                        } label: {
-                            if store.bridgeTargetMode == target {
-                                Label(target.shortLabel, systemImage: "checkmark")
-                            } else {
-                                Text(target.shortLabel)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(store.bridgeTargetMode.shortLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background {
+                if store.bridgeWorkMode {
+                    Capsule().fill(
+                        LinearGradient(
+                            colors: [Color.accentColor, Color.accentColor.opacity(0.86)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                } else {
+                    Capsule().fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.90 : 0.94))
+                }
+            }
+            .overlay(
+                Capsule().strokeBorder(
+                    store.bridgeWorkMode
+                        ? Color.white.opacity(0.32)
+                        : Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12),
+                    lineWidth: 1
+                )
+            )
+            .foregroundStyle(store.bridgeWorkMode ? Color.white : Color.primary)
+            .shadow(
+                color: store.bridgeWorkMode
+                    ? Color.accentColor.opacity(0.28)
+                    : Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06),
+                radius: 5,
+                x: 0,
+                y: 2
+            )
+        }
+        .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
+        .fixedSize()
+        .help("클릭해 코딩 ON/OFF · 담당 비서 · 저장소를 설정합니다")
+        .popover(isPresented: $showCodingPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("코딩 모드")
+                            .font(.system(size: 12.5, weight: .bold))
+                        Text(store.bridgeWorkMode ? "전송 시 코딩 모드로 자동 실행" : "꺼짐 · 일반 대화 모드")
+                            .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.38), lineWidth: 1))
-                    .foregroundStyle(Color.accentColor)
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { store.bridgeWorkMode },
+                        set: { next in
+                            withAnimation(OfficeMotion.fast) {
+                                store.setBridgeWorkMode(next)
+                            }
+                            let curRepo = store.bridgeRepoDisplayLabel
+                            store.showBanner(
+                                next
+                                    ? (store.bridgeTargetMode == .museTeam
+                                        ? "🤝 코딩 분업 ON (\(curRepo)) — 뮤즈가 Claude·Antigravity 역할을 나눠 계획을 제안해요."
+                                        : "💻 코딩 작업모드 ON (\(store.bridgeTargetMode.shortLabel) · \(curRepo))")
+                                    : "코딩 작업모드 OFF — 일반 대화로 돌아왔어요."
+                            )
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("코딩 담당 선택 (기본: 뮤즈 분업)")
-                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-                    .transition(.opacity)
-
-                Menu {
-                    if store.localRepos.isEmpty {
-                        Text("감지된 로컬 git 저장소 없음")
-                    } else {
-                        ForEach(store.localRepos, id: \.self) { repo in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("코딩 담당")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 5) {
+                        ForEach(OfficeStore.CodingTargetMode.allCases) { target in
+                            let sel = (store.bridgeTargetMode == target)
                             Button {
-                                store.selectExistingBridgeRepo(repo)
+                                store.setBridgeTargetMode(target)
+                                if !store.bridgeWorkMode {
+                                    store.setBridgeWorkMode(true)
+                                }
+                                store.showBanner(
+                                    target == .museTeam
+                                        ? "🤝 코딩 담당: 뮤즈 분업 (\(store.bridgeRepoDisplayLabel))"
+                                        : "💻 코딩 담당: \(target.shortLabel) (\(store.bridgeRepoDisplayLabel))"
+                                )
                             } label: {
-                                if !store.bridgeIsNewProject && store.bridgeSelectedRepo == repo {
-                                    Label(repo, systemImage: "checkmark")
-                                } else {
-                                    Text(repo)
+                                Text(target.shortLabel)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(sel ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .strokeBorder(sel ? Color.accentColor.opacity(0.50) : Color.primary.opacity(0.10), lineWidth: 1)
+                                    )
+                                    .foregroundStyle(sel ? Color.accentColor : Color.primary)
+                            }
+                            .buttonStyle(SnappyPressButtonStyle(scale: 0.96, elevated: false))
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("대상 저장소")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("새로고침") {
+                            store.refreshLocalBridgeState(force: true)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    }
+
+                    ScrollView {
+                        VStack(spacing: 2) {
+                            if store.bridgeIsNewProject && !store.bridgeSelectedRepo.isEmpty {
+                                HStack {
+                                    Text(store.bridgeRepoDisplayLabel)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                    Spacer()
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 10.5, weight: .bold))
+                                }
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            if store.localRepos.isEmpty {
+                                Text("감지된 로컬 git 저장소 없음")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(6)
+                            } else {
+                                ForEach(store.localRepos, id: \.self) { repo in
+                                    let isSel = (!store.bridgeIsNewProject && store.bridgeSelectedRepo == repo)
+                                    Button {
+                                        store.selectExistingBridgeRepo(repo)
+                                        if !store.bridgeWorkMode {
+                                            store.setBridgeWorkMode(true)
+                                        }
+                                        showCodingPopover = false
+                                    } label: {
+                                        HStack {
+                                            Text(repo)
+                                                .font(.system(size: 11.5, weight: isSel ? .semibold : .medium))
+                                                .lineLimit(1)
+                                            Spacer()
+                                            if isSel {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 10.5, weight: .bold))
+                                            }
+                                        }
+                                        .foregroundStyle(isSel ? Color.accentColor : Color.primary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(isSel ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                                        .contentShape(RoundedRectangle(cornerRadius: 8))
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
                     }
+                    .frame(maxHeight: 150)
+
                     Divider()
+
                     Button {
+                        showCodingPopover = false
                         store.newProjectNameInput = store.bridgeIsNewProject ? store.bridgeSelectedRepo : ""
                         store.newProjectNameError = ""
                         store.showNewProjectSheet = true
                     } label: {
-                        Label("✨ + 새 프로젝트 만들기…", systemImage: "folder.badge.plus")
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("✨ + 새 프로젝트 만들기…")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Spacer()
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    Button("저장소 목록 새로고침") {
-                        store.refreshLocalBridgeState(force: true)
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(store.bridgeRepoDisplayLabel)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.38), lineWidth: 1))
-                    .foregroundStyle(Color.accentColor)
+                    .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("코딩 대상 저장소 또는 새 프로젝트 선택")
-                .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
+            .padding(12)
+            .frame(width: 274)
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var activeAgentsStrip: some View {
@@ -6344,6 +6484,7 @@ struct ContentView: View {
         let anyBusy = !pendingSources.isEmpty
         let summaryDot: Color = anyBusy ? .orange : (!connectedAgents.isEmpty ? .green : .secondary.opacity(0.55))
         return Button {
+            showCodingPopover = false
             showModelPopover.toggle()
         } label: {
             HStack(spacing: 5) {
@@ -6362,14 +6503,15 @@ struct ContentView: View {
             .padding(.vertical, 5)
             .background(
                 Capsule()
-                    .fill(anyBusy ? Color.orange.opacity(0.12) : Color.primary.opacity(0.055))
+                    .fill(anyBusy ? Color.orange.opacity(0.14) : Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.90 : 0.94))
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(anyBusy ? Color.orange.opacity(0.4) : Color.primary.opacity(0.14), lineWidth: 1)
+                    .strokeBorder(anyBusy ? Color.orange.opacity(0.45) : Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12), lineWidth: 1)
             )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 5, x: 0, y: 2)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
         .fixedSize()
         .help("연결된 모델 목록 보기 · 클릭해 @멘션 또는 연결 설정")
         .popover(isPresented: $showModelPopover, arrowEdge: .top) {
