@@ -368,8 +368,30 @@ def is_work_trigger(text: str) -> bool:
     return bool(WORK_TRIGGER_RE.search(text or ""))
 
 
+def code_bridge_rooms() -> set[str]:
+    """Rooms whose owner may use the local repos on this machine (read, `[작업]`, push, merge).
+
+    Every room's own person posts as `web`, so `web` alone does not mean the machine's owner.
+    A guest room must never reach the owner's local git repos. Set `AI_OFFICE_CODE_ROOMS`
+    (comma separated) to allow more rooms; default is the owner's own room only.
+    """
+    raw = os.environ.get("AI_OFFICE_CODE_ROOMS", "").strip()
+    rooms = {r.strip().lower() for r in raw.split(",") if r.strip()} if raw else {"lee"}
+    return rooms | {"default"}
+
+
+def is_code_room_item(item: dict[str, Any]) -> bool:
+    room = str(item.get("room") or "default").strip().lower() or "default"
+    return room in code_bridge_rooms()
+
+
 def is_owner_direct_item(item: dict[str, Any]) -> bool:
-    """Strictly verify the item came directly from the owner (`web`), not another assistant."""
+    """Strictly verify the item came directly from the owner (`web`), not another assistant.
+
+    Only in a room allowed to use local repos: a guest is `web` in their own room too.
+    """
+    if not is_code_room_item(item):
+        return False
     if item.get("is_owner_direct") is True:
         return True
     senders = item.get("answer_senders")
@@ -1132,7 +1154,8 @@ def run_claude_linked(
         )
 
     # Stage 1: Chat / Read-Only mode with automatic session continuity + optional repo read access.
-    repos = discover_repos(search_roots)
+    # A guest room never gets the owner's local repos, not even to read.
+    repos = discover_repos(search_roots) if is_code_room_item(item) else {}
     matched = resolve_repo_from_text(joined_request, repos)
     add_dir: Path | None = None
     repo_name = ""
@@ -1433,7 +1456,8 @@ def run_agy_linked(
         )
 
     # Stage 1: Chat / Read-Only mode with automatic conversation continuity + optional repo read access.
-    repos = discover_repos(search_roots)
+    # A guest room never gets the owner's local repos, not even to read.
+    repos = discover_repos(search_roots) if is_code_room_item(item) else {}
     matched = resolve_repo_from_text(joined_request, repos)
     add_dir: Path | None = None
     repo_name = ""

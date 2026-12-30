@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import stat
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -747,3 +748,88 @@ def test_coding_shortcuts_trigger_work_mode():
         "@안티그래비티 코딩모드: Claude-config 정리해줘",
     ):
         assert bridge.WORK_TRIGGER_RE.search(msg) is not None, msg
+
+
+def test_guest_room_owner_cannot_touch_local_repos(tmp_path, monkeypatch):
+    """A guest posts as `web` in their own room. That must not count as the Mac owner."""
+    monkeypatch.delenv("AI_OFFICE_CODE_ROOMS", raising=False)
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    fake_claude, log_file = _make_fake_claude(tmp_path, mode="edit_file")
+
+    guest_work = {
+        "id": "g-work", "source": "claude", "room": "friend", "session_id": "s1",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@클로드 [작업] EarthCity 파일 수정해줘"],
+    }
+    out = bridge.run_claude_linked(
+        str(fake_claude), guest_work, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=tmp_path / "s.json",
+        chat_workdir=tmp_path / "wd", pending_file=tmp_path / "p.json",
+    )
+    assert "대표님이 직접 지시하실 때만" in out
+    assert not log_file.exists()
+    branch = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert branch == "main"
+
+    (tmp_path / "r").mkdir()
+    fake_read, read_log = _make_fake_claude(tmp_path / "r", mode="normal")
+    guest_read = {
+        "id": "g-read", "source": "claude", "room": "friend", "session_id": "s1",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@클로드 EarthCity 코드 보여줘"],
+    }
+    bridge.run_claude_linked(
+        str(fake_read), guest_read, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=tmp_path / "s2.json",
+        chat_workdir=tmp_path / "wd2",
+    )
+    calls = [json.loads(line) for line in read_log.read_text(encoding="utf-8").splitlines()]
+    assert all(str(demo.resolve()) not in c["args"] for c in calls)
+
+
+def test_code_rooms_can_be_extended_by_env(monkeypatch):
+    monkeypatch.setenv("AI_OFFICE_CODE_ROOMS", "lee, wife")
+    assert bridge.is_owner_direct_item({"room": "wife", "is_owner_direct": True})
+    assert not bridge.is_owner_direct_item({"room": "friend", "is_owner_direct": True})
+    monkeypatch.delenv("AI_OFFICE_CODE_ROOMS")
+    assert bridge.is_owner_direct_item({"is_owner_direct": True})
+    assert bridge.is_owner_direct_item({"room": "lee", "answer_senders": ["web"]})
+    assert not bridge.is_owner_direct_item({"room": "wife", "is_owner_direct": True})
+
+
+def _client_short_control_patterns() -> list[re.Pattern]:
+    root = Path(__file__).resolve().parent.parent
+    js = (root / "web" / "app.js").read_text(encoding="utf-8")
+    js_src = re.search(r"const CODING_SHORT_CONTROL_RE = /(.+)/i;", js).group(1)
+    swift = (root / "mac-app" / "Sources" / "AIOfficeApp.swift").read_text(encoding="utf-8")
+    swift_src = re.search(r'pattern: #"(\^\(\?:\(\?:@\\S\+\\s\+\)\*.+?)"#', swift).group(1)
+    return [re.compile(js_src, re.IGNORECASE), re.compile(swift_src, re.IGNORECASE)]
+
+
+def test_coding_toggle_never_wraps_a_reply_the_bridge_understands():
+    """With Coding ON the apps add `[작업] repo` to messages. A reply like `올리고 머지해`
+    must reach the bridge as is, or it starts a new task instead of answering the pending one."""
+    replies = [
+        "승인", "승인해줘", "진행해", "바로 실행", "해줘", "고쳐줘", "수정해줘", "proceed", "y", "run",
+        "취소", "아니", "아니요", "그만", "하지 마", "안 할게", "abort", "n",
+        "올려", "푸시해", "pr 올려줘", "PR 만들어줘", "push",
+        "올리고 머지해", "푸시하고 머지해줘", "pr 올리고 머지해", "push and merge",
+        "머지", "PR 머지해줘", "병합해", "merge",
+        "유지", "로컬 유지", "나중에", "닫기", "그냥 둬", "놔둬", "keep", "later",
+        "허용해줘", "그렇게 해", "중지",
+    ]
+    bridge_res = [bridge.APPROVAL_REPLY_RE, bridge.CANCEL_REPLY_RE, bridge.PUBLISH_REPLY_RE,
+                  bridge.PUBLISH_AND_MERGE_REPLY_RE, bridge.MERGE_REPLY_RE, bridge.KEEP_LOCAL_REPLY_RE]
+    for pat in _client_short_control_patterns():
+        for r in replies:
+            assert pat.match(r), r
+            assert pat.match(f"@Claude {r}"), r
+        assert not pat.match("EarthCity 버그 고쳐줘")
+    # Every bridge reply word in the list is a real bridge reply (keeps the list honest).
+    runner_words = {"허용해줘", "그렇게 해", "중지"}
+    for r in replies:
+        if r not in runner_words:
+            assert any(p.match(r) for p in bridge_res), r

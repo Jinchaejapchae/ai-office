@@ -981,7 +981,8 @@ final class DockIconAnimator {
         NSApp.dockTile.display()
 
         guard timer == nil else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: true) { [weak self] _ in
+        // 0.22초마다 다시 그리면 비서가 길게 일할 때 계속 CPU를 쓴다. 0.5초면 움직임은 보이고 그리기는 절반 아래다.
+        let tick = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let view = self.liveView, self.isBusy else { return }
                 view.phase = (view.phase + 1) % 24
@@ -989,6 +990,9 @@ final class DockIconAnimator {
                 NSApp.dockTile.display()
             }
         }
+        tick.tolerance = 0.15
+        RunLoop.main.add(tick, forMode: .common)
+        timer = tick
     }
 
     private func stopAnimating() {
@@ -3198,7 +3202,7 @@ final class OfficeStore: ObservableObject {
             }
         }
         if let ctrlRe = try? NSRegularExpression(
-            pattern: #"^(?:(?:@\S+\s+)*(?:승인(?:해|해줘|합니다)?|진행(?:해|해줘)?|실행(?:해|해줘)?|올려(?:줘|주세요)?|푸시(?:해|해줘)?|머지(?:해|해줘)?|병합(?:해|해줘)?|취소(?:해|해줘)?|중단(?:해)?|유지(?:해|해줘)?|응|어|ㅇㅇ|ㅇㅋ|오케이|좋아|ok|okay|yes|no|go|approve|push|pr|merge|cancel|stop|keep))[!.~?\s]*$"#,
+            pattern: #"^(?:(?:@\S+\s+)*(?:승인(?:해|해줘|합니다|할게)?|진행(?:해|해줘|하세요|하자)?|실행(?:해|해줘)?|허용(?:해|해줘|할게)?|바로\s*(?:실행|진행|해줘|고쳐줘)|해줘|고쳐줘|수정해줘|그렇게\s*해|올려(?:줘|주세요)?|푸시(?:해|해줘)?|pr\s*(?:올려|올려줘|올리기|생성|만들어|만들어줘)|올리고\s*머지(?:해|해줘)?|푸시하고\s*머지(?:해|해줘)?|pr\s*올리고\s*머지(?:해|해줘)?|push\s*(?:and|&)\s*merge|머지(?:해|해줘|합니다)?|pr\s*머지(?:해|해줘)?|병합(?:해|해줘)?|취소(?:해|해줘|합니다)?|중단(?:해)?|중지|그만|아니(?:요)?|안\s*(?:할게|해)|하지\s*마|유지(?:해|해줘)?|로컬\s*유지|나중에|닫기|그냥\s*둬|놔둬|응|어|ㅇㅇ|ㅇㅋ|오케이|좋아|ok|okay|yes|y|n|no|go|proceed|run|allow|approve|approved|push|pr|merge|cancel|stop|abort|keep|later))[!.~?\s]*$"#,
             options: [.caseInsensitive]
         ) {
             let ns = trimmed as NSString
