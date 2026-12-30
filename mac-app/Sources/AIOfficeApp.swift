@@ -3260,12 +3260,18 @@ final class OfficeStore: ObservableObject {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard bridgeWorkMode, !trimmed.isEmpty else { return trimmed }
         if let taggedRe = try? NSRegularExpression(
-            pattern: #"(?:^|\s)(?:\[작업\]|\[task\]|\[코딩\]|\[코딩분업\]|\[분업코딩\]|\[coding-team\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?:\s|$)"#,
+            pattern: #"(?:^|[\s*_`>(])(?:\[작업\]|\[task\]|\[코딩\]|\[코딩분업\]|\[분업코딩\]|\[coding-team\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?=[\s*_`.,:!)]|$)"#,
             options: [.caseInsensitive]
         ) {
             let ns = trimmed as NSString
             if taggedRe.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil {
-                return trimmed
+                // @ 없는 글은 뮤즈에게만 간다. 뮤즈는 코드를 못 고치므로 [작업]은 코딩 비서에게 바로 보낸다.
+                if trimmed.hasPrefix("@") || chatMode == .oneOnOne { return trimmed }
+                let lower = trimmed.lowercased()
+                if lower.contains("[코딩분업]") || lower.contains("[분업코딩]") || lower.contains("[coding-team]") {
+                    return "@뮤즈 \(trimmed)"
+                }
+                return bridgeTargetMode == .antigravity ? "@Antigravity \(trimmed)" : "@Claude \(trimmed)"
             }
         }
         if let ctrlRe = try? NSRegularExpression(

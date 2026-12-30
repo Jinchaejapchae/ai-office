@@ -53,7 +53,7 @@ DEFAULT_ATTACHMENTS_DIR = Path(os.environ.get("AI_OFFICE_ATTACHMENTS_DIR", Path.
 DEFAULT_INTERVAL_SEC = int(os.environ.get("AI_OFFICE_INTERVAL_SEC", "3"))
 DEFAULT_TIMEOUT_SEC = 25
 MAX_REPLIED_IDS = 500
-HANDLER_TIMEOUT_SEC = 400  # Longer than every backend timeout in auto_responder.py together.
+HANDLER_TIMEOUT_SEC = cli_run.TASK_BUDGET_SEC + 60  # Longer than every backend timeout in auto_responder.py together.
 _STATE_LOCK = threading.Lock()
 
 # Actions that must NEVER be auto-executed without explicit approval.

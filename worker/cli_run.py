@@ -18,7 +18,17 @@ from typing import Any
 
 CHAT_TIMEOUT_SEC = 120  # 이 이하로 부르면 일반 대화, 넘으면 코드·로컬 작업
 CHAT_BUDGET_SEC = 180  # 대화 답변 하나: 재시도와 다른 비서로 넘어가는 시간까지 합쳐서
-TASK_BUDGET_SEC = 400
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        value = default
+    return max(low, min(high, value))
+
+
+# 코드 작업(읽기·수정·테스트) 한 번에 주는 시간. 4분이면 실제 수정이 자주 중간에 끊겼다.
+WORK_TIMEOUT_SEC = _env_int("AI_OFFICE_WORK_TIMEOUT_SEC", 900, 120, 3600)
+TASK_BUDGET_SEC = max(400, WORK_TIMEOUT_SEC + 120)
 CANCEL_CHECK_SEC = 3.0
 KILL_GRACE_SEC = 3.0
 

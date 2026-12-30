@@ -42,7 +42,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = Path.home() / ".config" / "ai-office"
 PENDING_LOCAL_FILE = CONFIG_DIR / "pending_local_tasks.json"
 DEFAULT_WORK_ROOT = Path(os.environ.get("AI_OFFICE_WORK_DIR", Path.home() / "ai-office-work"))
-PENDING_TTL_SEC = 30 * 60
+# 0 = 대표님이 승인·취소할 때까지 기다린다 (AI_OFFICE_PENDING_TTL_SEC로 초 단위 만료 가능).
+try:
+    PENDING_TTL_SEC = max(0, int(os.environ.get("AI_OFFICE_PENDING_TTL_SEC", "0") or 0))
+except ValueError:
+    PENDING_TTL_SEC = 0
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_OUTPUT_FILES = 5
 RESULT_SUFFIX = "-files"
@@ -184,7 +188,7 @@ def _read_pending_unlocked(pending_file: Path) -> dict[str, dict[str, Any]]:
             return {
                 str(k): v
                 for k, v in raw.items()
-                if isinstance(v, dict) and now - float(v.get("created_ts") or 0) <= PENDING_TTL_SEC
+                if isinstance(v, dict) and (PENDING_TTL_SEC <= 0 or now - float(v.get("created_ts") or 0) <= PENDING_TTL_SEC)
             }
     except (OSError, ValueError):
         pass
