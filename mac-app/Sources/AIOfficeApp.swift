@@ -5984,49 +5984,55 @@ struct ContentView: View {
                     .zIndex(20)
             }
 
-            // 왼쪽(대화창 바깥)으로 부드럽게 열리는 모델 팝오버
+            // 모델 버튼 바로 왼쪽 바깥(세션 사이드바 쪽)으로 부드럽게 열리는 모델 팝오버
             if showModelPopover {
+                let leftChatEdge: CGFloat = store.showSessions ? (sessionsWidth + 6) : 0
+                let modelLeading: CGFloat = store.showSessions ? max(10, leftChatEdge - 236 + 6) : 14
+                let modelBottom: CGFloat = store.showSessions ? 58 : 96
                 VStack {
                     Spacer(minLength: 0)
                     HStack {
                         modelPopoverCard
-                            .padding(.leading, 12)
-                            .padding(.bottom, 58)
+                            .padding(.leading, modelLeading)
+                            .padding(.bottom, modelBottom)
                         Spacer(minLength: 0)
                     }
                 }
                 .transition(
                     .asymmetric(
                         insertion: .opacity
-                            .combined(with: .scale(scale: 0.90, anchor: .bottomLeading))
-                            .combined(with: .offset(x: -14, y: 8)),
+                            .combined(with: .scale(scale: 0.90, anchor: store.showSessions ? .bottomTrailing : .bottomLeading))
+                            .combined(with: .offset(x: store.showSessions ? 12 : 0, y: 6)),
                         removal: .opacity
-                            .combined(with: .scale(scale: 0.93, anchor: .bottomLeading))
-                            .combined(with: .offset(x: -10, y: 6))
+                            .combined(with: .scale(scale: 0.94, anchor: store.showSessions ? .bottomTrailing : .bottomLeading))
+                            .combined(with: .offset(x: store.showSessions ? 8 : 0, y: 4))
                     )
                 )
                 .zIndex(25)
             }
 
-            // 오른쪽(대화창 바깥)으로 부드럽게 열리는 코딩 팝오버
+            // 코딩 버튼 바로 오른쪽 바깥(워크스페이스 쪽)으로 부드럽게 열리는 코딩 팝오버
             if showCodingPopover {
+                let rightChatInset: CGFloat = store.showWorkspace ? (workspaceWidth + 6) : 0
+                let codingTrailing: CGFloat = store.showWorkspace ? max(10, rightChatInset - 276 + 6) : 14
+                let codingBottom: CGFloat = store.showWorkspace ? 58 : 96
                 VStack {
                     Spacer(minLength: 0)
                     HStack {
                         Spacer(minLength: 0)
                         codingPopoverCard
-                            .padding(.trailing, 12)
-                            .padding(.bottom, 58)
+                            .padding(.trailing, codingTrailing)
+                            .padding(.bottom, codingBottom)
                     }
                 }
                 .transition(
                     .asymmetric(
                         insertion: .opacity
-                            .combined(with: .scale(scale: 0.90, anchor: .bottomTrailing))
-                            .combined(with: .offset(x: 14, y: 8)),
+                            .combined(with: .scale(scale: 0.90, anchor: store.showWorkspace ? .bottomLeading : .bottomTrailing))
+                            .combined(with: .offset(x: store.showWorkspace ? -12 : 0, y: 6)),
                         removal: .opacity
-                            .combined(with: .scale(scale: 0.93, anchor: .bottomTrailing))
-                            .combined(with: .offset(x: 10, y: 6))
+                            .combined(with: .scale(scale: 0.94, anchor: store.showWorkspace ? .bottomLeading : .bottomTrailing))
+                            .combined(with: .offset(x: store.showWorkspace ? -8 : 0, y: 4))
                     )
                 )
                 .zIndex(25)
@@ -6645,7 +6651,6 @@ struct ContentView: View {
         let agents = store.activeDisplayAgents
         let pendingSources = Set(store.pendingItems.map { $0.source })
         let connectedAgents = agents.filter { store.isAgentConnected($0.id) || pendingSources.contains($0.id) }
-        let offlineAgents = agents.filter { !store.isAgentConnected($0.id) && !pendingSources.contains($0.id) }
         let anyBusy = !pendingSources.isEmpty
         let summaryDot: Color = anyBusy ? .orange : (!connectedAgents.isEmpty ? .green : .secondary.opacity(0.55))
         return Button {
