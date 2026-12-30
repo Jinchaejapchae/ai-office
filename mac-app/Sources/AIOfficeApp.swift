@@ -799,13 +799,16 @@ struct AgentAvatarBadge: View {
     let source: String
     var size: CGFloat = 22
     var isBusy: Bool = false
+    var alwaysAnimate: Bool = false
 
     @State private var isHovered: Bool = false
     @State private var pulsePhase: Bool = false
     @State private var spinPhase: Bool = false
 
+    private var isAnimating: Bool { isBusy || alwaysAnimate }
+
     private var busyOffsetY: CGFloat {
-        guard isBusy && pulsePhase else { return 0 }
+        guard isAnimating && pulsePhase else { return 0 }
         switch source {
         case "muse": return -3.0
         case "antigravity": return -3.5
@@ -815,7 +818,7 @@ struct AgentAvatarBadge: View {
     }
 
     private var busyRotation: Double {
-        if isBusy {
+        if isAnimating {
             switch source {
             case "muse": return pulsePhase ? 7.0 : -6.0
             case "gemini": return pulsePhase ? 14.0 : 0.0
@@ -829,7 +832,7 @@ struct AgentAvatarBadge: View {
     }
 
     private var busyScale: CGFloat {
-        if isBusy {
+        if isAnimating {
             switch source {
             case "gemini": return pulsePhase ? 1.11 : 1.0
             case "muse", "claude": return pulsePhase ? 1.08 : 0.98
@@ -854,7 +857,7 @@ struct AgentAvatarBadge: View {
                     .resizable()
                     .aspectRatio(contentMode: isFullBleed ? .fill : .fit)
                     .frame(width: isFullBleed ? size : size * 0.68, height: isFullBleed ? size : size * 0.68)
-                    .rotationEffect(.degrees(isBusy && source == "gpt" && spinPhase ? 360 : 0))
+                    .rotationEffect(.degrees(isAnimating && source == "gpt" && spinPhase ? 360 : 0))
             } else {
                 Circle()
                     .fill(accent)
@@ -875,10 +878,10 @@ struct AgentAvatarBadge: View {
             }
         }
         .onAppear {
-            if isBusy { startBusyMotion() }
+            if isAnimating { startBusyMotion() }
         }
-        .onChange(of: isBusy) { _, nowBusy in
-            if nowBusy {
+        .onChange(of: isAnimating) { _, nowAnimating in
+            if nowAnimating {
                 startBusyMotion()
             } else {
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -5866,6 +5869,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var sessionsWidth: CGFloat = 225
     @State private var workspaceWidth: CGFloat = 440
+    @State private var showModelPopover: Bool = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -6339,36 +6343,8 @@ struct ContentView: View {
         let offlineAgents = agents.filter { !store.isAgentConnected($0.id) && !pendingSources.contains($0.id) }
         let anyBusy = !pendingSources.isEmpty
         let summaryDot: Color = anyBusy ? .orange : (!connectedAgents.isEmpty ? .green : .secondary.opacity(0.55))
-        return Menu {
-            if !connectedAgents.isEmpty {
-                Section("연결된 모델 (클릭 시 @멘션)") {
-                    ForEach(connectedAgents) { agent in
-                        let isBusy = pendingSources.contains(agent.id)
-                        Button {
-                            store.insertMention(for: agent.id)
-                        } label: {
-                            Text(isBusy ? "🟠 \(agent.displayName) · 작업 중" : "🟢 \(agent.displayName)")
-                        }
-                    }
-                }
-            }
-            if !offlineAgents.isEmpty {
-                if !connectedAgents.isEmpty {
-                    Divider()
-                }
-                Section("미연결 모델 (클릭 시 연결)") {
-                    ForEach(offlineAgents) { agent in
-                        Button {
-                            store.promptConnectAgent(agent.id)
-                        } label: {
-                            Text("⚪️ \(agent.displayName) · 연결하기")
-                        }
-                    }
-                }
-            }
-            if agents.isEmpty {
-                Text("표시할 모델이 없습니다")
-            }
+        return Button {
+            showModelPopover.toggle()
         } label: {
             HStack(spacing: 5) {
                 Circle()
@@ -6378,7 +6354,7 @@ struct ContentView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Image(systemName: "chevron.right")
+                Image(systemName: showModelPopover ? "chevron.down" : "chevron.right")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(.secondary)
             }
@@ -6393,10 +6369,92 @@ struct ContentView: View {
                     .strokeBorder(anyBusy ? Color.orange.opacity(0.4) : Color.primary.opacity(0.14), lineWidth: 1)
             )
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
         .fixedSize()
         .help("연결된 모델 목록 보기 · 클릭해 @멘션 또는 연결 설정")
+        .popover(isPresented: $showModelPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                if !connectedAgents.isEmpty {
+                    Text("연결된 모델")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 4)
+                    ForEach(connectedAgents) { agent in
+                        let isBusy = pendingSources.contains(agent.id)
+                        Button {
+                            showModelPopover = false
+                            store.insertMention(for: agent.id)
+                        } label: {
+                            HStack(spacing: 8) {
+                                AgentAvatarBadge(source: agent.id, size: 22, isBusy: isBusy, alwaysAnimate: true)
+                                Circle()
+                                    .fill(isBusy ? Color.orange : Color.green)
+                                    .frame(width: 6, height: 6)
+                                Text(agent.displayName)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 10)
+                                Text(isBusy ? "작업 중" : "@멘션")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(isBusy ? Color.orange : Color.secondary)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .contentShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if !offlineAgents.isEmpty {
+                    if !connectedAgents.isEmpty {
+                        Divider()
+                            .padding(.vertical, 2)
+                    }
+                    Text("미연결 모델")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.top, 2)
+                    ForEach(offlineAgents) { agent in
+                        Button {
+                            showModelPopover = false
+                            store.promptConnectAgent(agent.id)
+                        } label: {
+                            HStack(spacing: 8) {
+                                AgentAvatarBadge(source: agent.id, size: 20, isBusy: false)
+                                    .opacity(0.55)
+                                Circle()
+                                    .fill(Color.secondary.opacity(0.45))
+                                    .frame(width: 6, height: 6)
+                                Text(agent.displayName)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 10)
+                                Text("연결")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .contentShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                if agents.isEmpty {
+                    Text("표시할 모델이 없습니다")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                }
+            }
+            .padding(8)
+            .frame(minWidth: 225)
+        }
     }
 
 
