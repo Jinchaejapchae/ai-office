@@ -1171,13 +1171,23 @@ struct ComposerBarView: View {
                 .buttonStyle(.plain)
                 .help("파일·사진·영상 첨부")
 
-                TextField("지시를 입력하세요 (@전체 또는 @연결된 비서, 방향키로 선택)", text: $composer.draft, axis: .vertical)
+                TextField(
+                    store.bridgeWorkMode
+                        ? "코딩 지시를 입력하세요 (\(store.bridgeSelectedRepo.isEmpty ? "기본 저장소" : store.bridgeSelectedRepo) 전용 브랜치 · 끄려면 Coding 클릭)"
+                        : "지시를 입력하세요 (@전체 또는 @연결된 비서, 방향키로 선택)",
+                    text: $composer.draft,
+                    axis: .vertical
+                )
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .lineLimit(1...5)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .strokeBorder(store.bridgeWorkMode ? Color.accentColor.opacity(0.65) : Color.clear, lineWidth: 1.5)
+                    )
                     .onChange(of: composer.draft) { _, newValue in
                         let curCount = composer.mentionCandidates(activeAgents: store.activeDisplayAgents, connectedIDs: store.connectedAgentIDs).count
                         if composer.mentionIndex >= curCount {
