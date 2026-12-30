@@ -57,7 +57,9 @@ SESSION_MAX_TOKENS = int(os.environ.get("AI_OFFICE_SESSION_MAX_TOKENS", "80000")
 SESSION_MIN_TURNS = 6  # 시작부터 무거운 대화가 매번 새로 시작하지 않게
 SESSION_MAX_TURNS = 40  # 토큰 수를 알 수 없을 때
 SUMMARY_TIMEOUT_SEC = 45
-PENDING_WORK_TTL_SEC = 1800  # 30 minutes
+# An approval card waits until the owner presses it (0 = never expires). Set
+# AI_OFFICE_PENDING_TTL_SEC to a number of seconds to let old cards lapse instead.
+PENDING_WORK_TTL_SEC = cli_run._env_int("AI_OFFICE_PENDING_TTL_SEC", 0, 0, 30 * 24 * 3600)
 # A real code change (read, edit, test) often takes more than 4 minutes. Keep in step with cli_run / poller.
 WORK_TIMEOUT_SEC = cli_run.WORK_TIMEOUT_SEC
 AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon").strip()
@@ -604,6 +606,18 @@ def is_merge_reply(text: str) -> bool:
     return bool(body and MERGE_REPLY_RE.match(body))
 
 
+# The exact words the room's approval card buttons send (web app sendQuickBridgeAction).
+CARD_BUTTON_REPLY_RE = re.compile(r"^(?:승인|취소|올려|유지|머지)$")
+
+
+def no_pending_card_reply(text: str) -> str | None:
+    """A card button pressed when nothing waits any more: say so instead of chatting about it."""
+    body = _strip_leading_mentions(text).strip()
+    if body and CARD_BUTTON_REPLY_RE.match(body):
+        return "지금 이 대화에서 승인을 기다리는 작업이 없어요. 이미 처리됐거나 더 새 요청으로 바뀌었어요."
+    return None
+
+
 def is_keep_local_reply(text: str) -> bool:
     body = _strip_leading_mentions(text)
     return bool(body and KEEP_LOCAL_REPLY_RE.match(body))
@@ -625,7 +639,9 @@ def _read_pending_unlocked(pending_file: Path) -> dict[str, dict[str, Any]]:
             now = _dt.datetime.now(_dt.timezone.utc).timestamp()
             valid: dict[str, dict[str, Any]] = {}
             for k, v in raw.items():
-                if isinstance(v, dict) and now - float(v.get("created_ts") or 0) <= PENDING_WORK_TTL_SEC:
+                if isinstance(v, dict) and (
+                    PENDING_WORK_TTL_SEC <= 0 or now - float(v.get("created_ts") or 0) <= PENDING_WORK_TTL_SEC
+                ):
                     valid[str(k)] = v
             return valid
     except (OSError, ValueError):
@@ -1342,6 +1358,10 @@ def run_claude_linked(
         )
         if handled is not None:
             return handled
+    else:
+        stale = no_pending_card_reply(joined_request)
+        if stale:
+            return stale
 
     wants_work = is_work_trigger(joined_request)
     forced_plan = False
@@ -1702,6 +1722,10 @@ def run_agy_linked(
         )
         if handled is not None:
             return handled
+    else:
+        stale = no_pending_card_reply(joined_request)
+        if stale:
+            return stale
 
     wants_work = is_work_trigger(joined_request)
     forced_plan = False

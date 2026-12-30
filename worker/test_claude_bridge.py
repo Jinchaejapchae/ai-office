@@ -1039,3 +1039,26 @@ def test_work_timeout_gives_clear_reply_not_generic_failure(tmp_path):
 def test_work_timeout_default_is_longer_than_four_minutes():
     assert bridge.WORK_TIMEOUT_SEC >= 600
     assert bridge.cli_run.TASK_BUDGET_SEC > bridge.WORK_TIMEOUT_SEC
+
+
+def test_approval_card_waits_until_owner_decides(tmp_path):
+    pending_file = tmp_path / "p.json"
+    bridge.save_pending_work("lee:s1:claude", {"kind": "work", "repo_name": "X"}, pending_file=pending_file)
+    data = json.loads(pending_file.read_text(encoding="utf-8"))
+    data["lee:s1:claude"]["created_ts"] -= 3 * 24 * 3600  # three days old
+    pending_file.write_text(json.dumps(data), encoding="utf-8")
+    assert bridge.get_pending_work("lee:s1:claude", pending_file=pending_file)
+
+
+def test_card_button_with_nothing_pending_says_so(tmp_path):
+    fake_claude, log_file = _make_fake_claude(tmp_path, mode="normal")
+    item = {"id": "c1", "source": "claude", "room": "lee", "session_id": "s1",
+            "is_owner_direct": True, "answer_senders": ["web"], "answer_to": ["@Claude 승인"]}
+    out = bridge.run_claude_linked(
+        str(fake_claude), item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply, search_roots=[],
+        sessions_file=tmp_path / "s.json", pending_file=tmp_path / "p.json",
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "승인을 기다리는 작업이 없어요" in out
+    assert not log_file.exists()
