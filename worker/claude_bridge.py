@@ -58,6 +58,8 @@ SESSION_MIN_TURNS = 6  # 시작부터 무거운 대화가 매번 새로 시작�
 SESSION_MAX_TURNS = 40  # 토큰 수를 알 수 없을 때
 SUMMARY_TIMEOUT_SEC = 45
 PENDING_WORK_TTL_SEC = 1800  # 30 minutes
+# A real code change (read, edit, test) often takes more than 4 minutes. Keep in step with cli_run / poller.
+WORK_TIMEOUT_SEC = cli_run.WORK_TIMEOUT_SEC
 AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon").strip()
 AGY_FAST_MODEL = os.environ.get("AI_OFFICE_AGY_FAST_MODEL", "gemini-helium").strip()
 
@@ -66,13 +68,18 @@ _PENDING_LOCK = threading.Lock()
 _REPO_WORK_LOCKS_GUARD = threading.Lock()
 _REPO_WORK_LOCKS: dict[str, threading.Lock] = {}
 
+# Tags may come wrapped in Markdown (`**[작업]**`, `` `[코딩분업]` ``), as assistants often bold them.
+# Keep in step with CODING_ALREADY_TAGGED_RE in the web app.
+_TAG_BEFORE = r"(?:^|[\s*_`>(])"
+_TAG_AFTER = r"(?=[\s*_`.,:!)]|$)"
+
 WORK_TRIGGER_RE = re.compile(
-    r"(?:^|\s)(?:\[작업\]|\[task\]|\[코딩\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)(?:\s|$)",
+    _TAG_BEFORE + r"(?:\[작업\]|\[task\]|\[코딩\]|/작업|/work|/코딩|/coding|/code|작업모드\s*:|코딩모드\s*:)" + _TAG_AFTER,
     re.IGNORECASE,
 )
 
 CODING_DIVISION_RE = re.compile(
-    r"(?:^|\s)(?:\[코딩분업\]|\[분업코딩\]|\[coding-team\])(?:\s|$)",
+    _TAG_BEFORE + r"(?:\[코딩분업\]|\[분업코딩\]|\[coding-team\])" + _TAG_AFTER,
     re.IGNORECASE,
 )
 
@@ -660,6 +667,26 @@ def pop_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[s
         return entry
 
 
+def _work_timeout_reply(agent_mention: str, repo_name: str, repo_path: Path, branch: str, timeout: int) -> str:
+    """A code run that ran out of time: say so plainly instead of the generic failure notice."""
+    minutes = max(1, round(timeout / 60))
+    try:
+        stat = collect_work_diff_stat(repo_path)
+    except Exception:  # noqa: BLE001 - the summary is a courtesy
+        stat = ""
+    lines = [
+        f"⏱️ `{repo_name}` 작업이 {minutes}분 안에 끝나지 않아 멈췄어요. 원격 push는 하지 않았어요.",
+        f"지금까지 바뀐 내용은 로컬 `{branch}` 브랜치에 그대로 있어요.",
+    ]
+    if stat:
+        lines.append(stat)
+    lines.append(
+        f"이어서 하려면 `@{agent_mention} [작업] {repo_name} 이어서 마무리해줘`처럼 범위를 줄여 다시 보내 주세요. "
+        "시간 제한은 맥의 `AI_OFFICE_WORK_TIMEOUT_SEC`(초)로 늘릴 수 있어요."
+    )
+    return "\n".join(lines)
+
+
 def _approval_banner(agent_mention: str, repo_name: str) -> str:
     return (
         f"\n\n---\n"
@@ -1231,10 +1258,13 @@ def _run_claude_work(
 
         att_dirs = _session_attachment_dirs(item)
         cmd = _build_claude_cmd(bin_path, mode="work", resume_id=prev_sid, extra_dirs=att_dirs)
-        rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
-        if rc != 0 and prev_sid:
-            cmd = _build_claude_cmd(bin_path, mode="work", resume_id=None, extra_dirs=att_dirs)
+        try:
             rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
+            if rc != 0 and prev_sid:
+                cmd = _build_claude_cmd(bin_path, mode="work", resume_id=None, extra_dirs=att_dirs)
+                rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
+        except subprocess.TimeoutExpired:
+            return clean_reply_fn(_work_timeout_reply("Claude", repo_name, repo_path, branch, work_timeout))
         if rc != 0 or not stdout.strip():
             return None
 
@@ -1284,7 +1314,7 @@ def run_claude_linked(
     pending_file: Path = PENDING_WORK_FILE,
     chat_workdir: Path = DEFAULT_CHAT_WORKDIR,
     chat_timeout: int = 120,
-    work_timeout: int = 240,
+    work_timeout: int = WORK_TIMEOUT_SEC,
     fast: bool = False,
 ) -> str | None:
     """Run Claude Code CLI with automatic session continuity, approval workflow, branch coding, and PR publish/merge."""
@@ -1314,12 +1344,18 @@ def run_claude_linked(
             return handled
 
     wants_work = is_work_trigger(joined_request)
-    if wants_work:
-        if not is_owner_direct_item(item):
+    forced_plan = False
+    if wants_work and not is_owner_direct_item(item):
+        if not is_code_room_item(item):
             return (
                 "로컬 저장소 코드 수정(`[작업]`)은 안전 규칙상 **대표님이 직접 지시하실 때만** 실행합니다. "
                 "대표님께서 직접 `@Claude [작업] <저장소명> ...`으로 요청해 주세요."
             )
+        # Another assistant passed `[작업]` on (e.g. Muse splitting the work). Do not refuse and
+        # do not edit: plan read-only and put an approval card up that only the owner can press.
+        wants_work = False
+        forced_plan = True
+    if wants_work:
 
         repos = discover_repos(search_roots)
         matched = resolve_repo_from_text(joined_request, repos)
@@ -1389,7 +1425,7 @@ def run_claude_linked(
         add_dir = _safe_readonly_add_dir(repo_name, repo_path)
         repo_path_str = str(repo_path)
         scope = f"read:{repo_name}"
-        needs_approval_offer = is_code_change_intent(joined_request)
+        needs_approval_offer = forced_plan or is_code_change_intent(joined_request)
         extra = APPROVAL_PLAN_APPENDIX.format(repo_path=str(add_dir)) if needs_approval_offer else ""
         prompt_body = (
             f"{system}"
@@ -1573,18 +1609,21 @@ def _run_agy_work(
         cmd = _build_agy_cmd(
             bin_path, work_prompt, mode="work", conversation_id=prev_cid, extra_dirs=att_dirs, model=used_model
         )
-        rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
-        if rc != 0 and prev_cid:
-            cmd = _build_agy_cmd(
-                bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=used_model
-            )
+        try:
             rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
-        if rc != 0 and used_model:
-            used_model = None
-            cmd = _build_agy_cmd(
-                bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=None
-            )
-            rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+            if rc != 0 and prev_cid:
+                cmd = _build_agy_cmd(
+                    bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=used_model
+                )
+                rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+            if rc != 0 and used_model:
+                used_model = None
+                cmd = _build_agy_cmd(
+                    bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=None
+                )
+                rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+        except subprocess.TimeoutExpired:
+            return clean_reply_fn(_work_timeout_reply("Antigravity", repo_name, repo_path, branch, work_timeout))
         if rc != 0 or not stdout.strip():
             return None
 
@@ -1635,7 +1674,7 @@ def run_agy_linked(
     pending_file: Path = PENDING_WORK_FILE,
     chat_workdir: Path = DEFAULT_AGY_WORKDIR,
     chat_timeout: int = 120,
-    work_timeout: int = 240,
+    work_timeout: int = WORK_TIMEOUT_SEC,
     fast: bool = False,
 ) -> str | None:
     """Run Antigravity CLI (`agy`) with automatic conversation continuity, approval workflow, branch coding, and PR publish/merge."""
@@ -1665,12 +1704,18 @@ def run_agy_linked(
             return handled
 
     wants_work = is_work_trigger(joined_request)
-    if wants_work:
-        if not is_owner_direct_item(item):
+    forced_plan = False
+    if wants_work and not is_owner_direct_item(item):
+        if not is_code_room_item(item):
             return (
                 "로컬 저장소 코드 수정(`[작업]`)은 안전 규칙상 **대표님이 직접 지시하실 때만** 실행합니다. "
                 "대표님께서 직접 `@Antigravity [작업] <저장소명> ...`으로 요청해 주세요."
             )
+        # Another assistant passed `[작업]` on (e.g. Muse splitting the work). Do not refuse and
+        # do not edit: plan read-only and put an approval card up that only the owner can press.
+        wants_work = False
+        forced_plan = True
+    if wants_work:
 
         repos = discover_repos(search_roots)
         matched = resolve_repo_from_text(joined_request, repos)
@@ -1740,7 +1785,7 @@ def run_agy_linked(
         add_dir = _safe_readonly_add_dir(repo_name, repo_path)
         repo_path_str = str(repo_path)
         scope = f"read:{repo_name}"
-        needs_approval_offer = is_code_change_intent(joined_request)
+        needs_approval_offer = forced_plan or is_code_change_intent(joined_request)
         extra = APPROVAL_PLAN_APPENDIX.format(repo_path=str(add_dir)) if needs_approval_offer else ""
         prompt_body = (
             f"{system}"

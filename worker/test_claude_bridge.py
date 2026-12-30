@@ -170,12 +170,14 @@ def test_stage1_readonly_repo_attaches_add_dir_and_protects_vault(tmp_path):
     assert "Bash" in disallowed and "Edit" in disallowed and "Read(//**/vault/**)" in disallowed
 
 
-def test_stage2_work_mode_rejects_non_owner_requests(tmp_path):
+def test_stage2_work_mode_non_owner_gets_plan_and_owner_card_only(tmp_path):
     repos_root = tmp_path / "repos"
     demo = _make_git_repo(repos_root, "EarthCity")
+    readme_before = (demo / "README.md").read_text(encoding="utf-8")
     fake_claude, log_file = _make_fake_claude(tmp_path, mode="edit_file")
+    pending_file = tmp_path / "p.json"
 
-    # Muse or Gemini requesting [작업] must be hard-blocked!
+    # Muse passing [작업] on: no edit, only a read-only plan and an approval card for the owner.
     item = {
         "id": "w-muse",
         "source": "claude",
@@ -183,7 +185,7 @@ def test_stage2_work_mode_rejects_non_owner_requests(tmp_path):
         "session_id": "default",
         "is_owner_direct": False,
         "answer_senders": ["muse"],
-        "answer_to": ["@클로드 [작업] EarthCity 파일 수정해줘"],
+        "answer_to": ["@클로드 **[작업]** EarthCity 파일 수정해줘"],
     }
     out = bridge.run_claude_linked(
         str(fake_claude), item, "SYS", "USER",
@@ -191,11 +193,25 @@ def test_stage2_work_mode_rejects_non_owner_requests(tmp_path):
         search_roots=[repos_root],
         sessions_file=tmp_path / "s.json",
         chat_workdir=tmp_path / "wd",
+        pending_file=pending_file,
     )
-    assert "대표님이 직접 지시하실 때만" in out
-    assert not log_file.exists()
+    assert "로컬 작업 승인 대기" in out
+    assert (demo / "README.md").read_text(encoding="utf-8") == readme_before
     branch = subprocess.check_output(["git", "-C", str(demo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
     assert branch == "main"
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1 and "acceptEdits" not in " ".join(calls[0]["args"])
+
+    # Muse "approving" is refused; the pending work stays for the owner.
+    muse_ok = {**item, "id": "w-muse2", "answer_to": ["@클로드 승인"]}
+    refused = bridge.run_claude_linked(
+        str(fake_claude), muse_ok, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=tmp_path / "s.json",
+        chat_workdir=tmp_path / "wd", pending_file=pending_file,
+    )
+    assert "대표님이 직접 확인해 주셔야" in refused
+    assert bridge.get_pending_work(bridge.pending_work_key(item, "claude"), pending_file=pending_file)
 
 
 def test_stage2_work_mode_blocks_dirty_main_and_runs_isolated_branch_when_clean(tmp_path):
@@ -437,8 +453,11 @@ def test_agy_stage2_owner_only_work_mode_and_isolated_branch(tmp_path):
         pending_file=pending_file,
         chat_workdir=tmp_path / "wd",
     )
-    assert "대표님이 직접 지시하실 때만" in refused
-    assert not log_file.exists()
+    assert "로컬 작업 승인 대기" in refused
+    assert (demo / "README.md").read_text(encoding="utf-8") == "# Demo\n" or "updated by agy" not in (demo / "README.md").read_text(encoding="utf-8")
+    assert bridge.get_pending_work(bridge.pending_work_key(muse_item, "antigravity"), pending_file=pending_file)
+    bridge.pop_pending_work(bridge.pending_work_key(muse_item, "antigravity"), pending_file=pending_file)
+    log_file.unlink(missing_ok=True)
 
     # Owner direct -> creates ai-office/* branch, runs with --mode=auto --sandbox, offers PR publish
     owner_item = {
@@ -993,3 +1012,30 @@ def test_muse_persona_includes_coding_division_protocol():
     assert "@Claude" in muse and "@Antigravity" in muse
     assert "[새프로젝트:이름]" in muse
     assert "절대 `[작업]` 태그는 쓰지 마라" in muse
+
+
+def test_work_timeout_gives_clear_reply_not_generic_failure(tmp_path):
+    repos_root = tmp_path / "repos"
+    demo = _make_git_repo(repos_root, "EarthCity")
+    slow = tmp_path / "slow-claude"
+    slow.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
+    slow.chmod(slow.stat().st_mode | stat.S_IEXEC)
+    owner_item = {
+        "id": "w-slow", "source": "claude", "room": "lee", "session_id": "s1",
+        "is_owner_direct": True, "answer_senders": ["web"],
+        "answer_to": ["@클로드 [작업] EarthCity README 개선해줘"],
+    }
+    out = bridge.run_claude_linked(
+        str(slow), owner_item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=tmp_path / "s.json",
+        pending_file=tmp_path / "p.json", chat_workdir=tmp_path / "wd", work_timeout=2,
+    )
+    assert "끝나지 않아 멈췄어요" in out
+    assert "ai-office/" in out
+    assert demo.is_dir()
+
+
+def test_work_timeout_default_is_longer_than_four_minutes():
+    assert bridge.WORK_TIMEOUT_SEC >= 600
+    assert bridge.cli_run.TASK_BUDGET_SEC > bridge.WORK_TIMEOUT_SEC
