@@ -4896,6 +4896,15 @@ struct SettingsPopoverView: View {
     @EnvironmentObject var store: OfficeStore
     @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    var onClose: (() -> Void)? = nil
+
+    private func closeSettings() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
+    }
     @State private var activeCategory: SettingsCategory = .chat
     @State private var hoveredCategory: SettingsCategory? = nil
     @Namespace private var settingsNavNS
@@ -4944,7 +4953,7 @@ struct SettingsPopoverView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("닫기") { dismiss() }
+                Button("닫기") { closeSettings() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
@@ -5199,7 +5208,7 @@ struct SettingsPopoverView: View {
                                 .font(.caption.bold())
                                 .foregroundStyle(.secondary)
                             Button("회의 종료", role: .destructive) {
-                                dismiss()
+                                closeSettings()
                                 Task { await store.endMeeting() }
                             }
                             .buttonStyle(.bordered)
@@ -5352,7 +5361,7 @@ struct SettingsPopoverView: View {
 
                 Button("입력창에 넣기") {
                     store.applyCodeBridgePrefix()
-                    dismiss()
+                    closeSettings()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -5463,7 +5472,7 @@ struct SettingsPopoverView: View {
     private var connectSettingsPane: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
-                dismiss()
+                closeSettings()
                 store.openAgentConnect(for: store.connectAgentID)
             } label: {
                 HStack(spacing: 8) {
@@ -5501,7 +5510,7 @@ struct SettingsPopoverView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("API 키 변경") {
-                    dismiss()
+                    closeSettings()
                     store.needsAPIKey = true
                 }
                 .buttonStyle(.bordered)
@@ -5518,12 +5527,12 @@ struct SettingsPopoverView: View {
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 Button("요약하기") {
-                    dismiss()
+                    closeSettings()
                     Task { await store.requestSummary() }
                 }
                 .buttonStyle(.bordered)
                 Button("화면 비우기", role: .destructive) {
-                    dismiss()
+                    closeSettings()
                     Task { await store.clearScreen() }
                 }
                 .buttonStyle(.bordered)
@@ -5546,7 +5555,7 @@ struct SettingsPopoverView: View {
                 }
                 if store.canRollbackToPreviousVersion, let meta = store.rollbackBackupMeta {
                     Button {
-                        dismiss()
+                        closeSettings()
                         store.requestManualRollback()
                     } label: {
                         Label("이전 버전(v\(meta.previous_version)) 롤백", systemImage: "arrow.uturn.backward.circle")
@@ -5570,11 +5579,11 @@ struct SettingsPopoverView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.caption)
                             .onSubmit {
-                                dismiss()
+                                closeSettings()
                                 store.launchTerminalBuildAndPublish()
                             }
                         Button {
-                            dismiss()
+                            closeSettings()
                             store.launchTerminalBuildAndPublish()
                         } label: {
                             Label("빌드 · 배포", systemImage: "terminal.fill")
@@ -5929,36 +5938,165 @@ struct ContentView: View {
     @State private var showCodingPopover: Bool = false
 
     var body: some View {
-        HStack(spacing: 0) {
-            if store.showSessions {
-                HStack(spacing: 0) {
-                    SessionSidebarView()
-                        .environmentObject(store)
-                        .frame(width: sessionsWidth)
-                        .frame(maxHeight: .infinity)
-                    PaneResizeHandle(width: $sessionsWidth, range: 190...320, direction: 1)
+        ZStack {
+            HStack(spacing: 0) {
+                if store.showSessions {
+                    HStack(spacing: 0) {
+                        SessionSidebarView()
+                            .environmentObject(store)
+                            .frame(width: sessionsWidth)
+                            .frame(maxHeight: .infinity)
+                        PaneResizeHandle(width: $sessionsWidth, range: 190...320, direction: 1)
+                    }
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+                    .zIndex(1)
                 }
-                .transition(.move(edge: .leading).combined(with: .opacity))
-                .zIndex(1)
+                chatPane
+                    .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                    .layoutPriority(1)
+                if store.showWorkspace {
+                    HStack(spacing: 0) {
+                        PaneResizeHandle(width: $workspaceWidth, range: 320...720, direction: -1)
+                        WorkspacePanelView()
+                            .environmentObject(store)
+                            .frame(width: workspaceWidth)
+                            .frame(maxHeight: .infinity)
+                    }
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .zIndex(1)
+                }
             }
-            chatPane
-                .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-                .layoutPriority(1)
-            if store.showWorkspace {
-                HStack(spacing: 0) {
-                    PaneResizeHandle(width: $workspaceWidth, range: 320...720, direction: -1)
-                    WorkspacePanelView()
-                        .environmentObject(store)
-                        .frame(width: workspaceWidth)
-                        .frame(maxHeight: .infinity)
+            .clipped()
+            .animation(OfficeMotion.sidebar, value: store.showSessions)
+            .animation(OfficeMotion.sidebar, value: store.showWorkspace)
+
+            // 모델 / 코딩 팝오버 외부 클릭 시 부드러운 스프링 닫기
+            if showModelPopover || showCodingPopover {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(OfficeMotion.snappy) {
+                            showModelPopover = false
+                            showCodingPopover = false
+                        }
+                    }
+                    .zIndex(20)
+            }
+
+            // 왼쪽(대화창 바깥)으로 부드럽게 열리는 모델 팝오버
+            if showModelPopover {
+                VStack {
+                    Spacer(minLength: 0)
+                    HStack {
+                        modelPopoverCard
+                            .padding(.leading, 12)
+                            .padding(.bottom, 58)
+                        Spacer(minLength: 0)
+                    }
                 }
-                .transition(.move(edge: .trailing).combined(with: .opacity))
-                .zIndex(1)
+                .transition(
+                    .asymmetric(
+                        insertion: .opacity
+                            .combined(with: .scale(scale: 0.90, anchor: .bottomLeading))
+                            .combined(with: .offset(x: -14, y: 8)),
+                        removal: .opacity
+                            .combined(with: .scale(scale: 0.93, anchor: .bottomLeading))
+                            .combined(with: .offset(x: -10, y: 6))
+                    )
+                )
+                .zIndex(25)
+            }
+
+            // 오른쪽(대화창 바깥)으로 부드럽게 열리는 코딩 팝오버
+            if showCodingPopover {
+                VStack {
+                    Spacer(minLength: 0)
+                    HStack {
+                        Spacer(minLength: 0)
+                        codingPopoverCard
+                            .padding(.trailing, 12)
+                            .padding(.bottom, 58)
+                    }
+                }
+                .transition(
+                    .asymmetric(
+                        insertion: .opacity
+                            .combined(with: .scale(scale: 0.90, anchor: .bottomTrailing))
+                            .combined(with: .offset(x: 14, y: 8)),
+                        removal: .opacity
+                            .combined(with: .scale(scale: 0.93, anchor: .bottomTrailing))
+                            .combined(with: .offset(x: 10, y: 6))
+                    )
+                )
+                .zIndex(25)
+            }
+
+            // 설정창: 고불투명 Liquid Glass + 열기/닫기 스프링 애니메이션 모달
+            if store.showSettings {
+                Color.black.opacity(colorScheme == .dark ? 0.42 : 0.22)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(OfficeMotion.snappy) {
+                            store.showSettings = false
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(40)
+
+                SettingsPopoverView(onClose: {
+                    withAnimation(OfficeMotion.snappy) {
+                        store.showSettings = false
+                    }
+                })
+                .environmentObject(store)
+                .background(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(colorScheme == .dark ? 0.20 : 0.92),
+                                    Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 1
+                        )
+                )
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.52 : 0.20), radius: 30, x: 0, y: 14)
+                .transition(
+                    .asymmetric(
+                        insertion: .opacity
+                            .combined(with: .scale(scale: 0.92))
+                            .combined(with: .offset(y: -14)),
+                        removal: .opacity
+                            .combined(with: .scale(scale: 0.95))
+                            .combined(with: .offset(y: -8))
+                    )
+                )
+                .zIndex(45)
             }
         }
-        .clipped()
-        .animation(OfficeMotion.sidebar, value: store.showSessions)
-        .animation(OfficeMotion.sidebar, value: store.showWorkspace)
+        .animation(OfficeMotion.snappy, value: showModelPopover)
+        .animation(OfficeMotion.snappy, value: showCodingPopover)
+        .animation(OfficeMotion.snappy, value: store.showSettings)
+        .onExitCommand {
+            withAnimation(OfficeMotion.snappy) {
+                if store.showSettings {
+                    store.showSettings = false
+                } else if showModelPopover || showCodingPopover {
+                    showModelPopover = false
+                    showCodingPopover = false
+                }
+            }
+        }
         .navigationTitle("AI 비서실")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -5997,12 +6135,13 @@ struct ContentView: View {
                 .help("오늘 대화 Vault · Google Drive 저장")
 
                 Button {
-                    store.showSettings.toggle()
+                    withAnimation(OfficeMotion.snappy) {
+                        showModelPopover = false
+                        showCodingPopover = false
+                        store.showSettings.toggle()
+                    }
                 } label: {
                     Label("설정", systemImage: "gearshape")
-                }
-                .popover(isPresented: $store.showSettings, arrowEdge: .bottom) {
-                    SettingsPopoverView().environmentObject(store)
                 }
                 .help("회의 설정")
 
@@ -6253,8 +6392,10 @@ struct ContentView: View {
     private var codingToggleStrip: some View {
         let repoDisp = store.bridgeRepoDisplayLabel
         return Button {
-            showModelPopover = false
-            showCodingPopover.toggle()
+            withAnimation(OfficeMotion.snappy) {
+                showModelPopover = false
+                showCodingPopover.toggle()
+            }
         } label: {
             HStack(spacing: 5) {
                 Circle()
@@ -6305,8 +6446,10 @@ struct ContentView: View {
         .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
         .fixedSize()
         .help("클릭해 코딩 ON/OFF · 담당 비서 · 저장소를 설정합니다")
-        .popover(isPresented: $showCodingPopover, arrowEdge: .top) {
-            VStack(alignment: .leading, spacing: 10) {
+    }
+
+    private var codingPopoverCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("코딩 모드")
@@ -6423,7 +6566,9 @@ struct ContentView: View {
                                         if !store.bridgeWorkMode {
                                             store.setBridgeWorkMode(true)
                                         }
-                                        showCodingPopover = false
+                                        withAnimation(OfficeMotion.snappy) {
+                                            showCodingPopover = false
+                                        }
                                     } label: {
                                         HStack {
                                             Text(repo)
@@ -6451,7 +6596,9 @@ struct ContentView: View {
                     Divider()
 
                     Button {
-                        showCodingPopover = false
+                        withAnimation(OfficeMotion.snappy) {
+                            showCodingPopover = false
+                        }
                         store.newProjectNameInput = store.bridgeIsNewProject ? store.bridgeSelectedRepo : ""
                         store.newProjectNameError = ""
                         store.showNewProjectSheet = true
@@ -6471,9 +6618,27 @@ struct ContentView: View {
                     .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
                 }
             }
-            .padding(12)
-            .frame(width: 274)
-        }
+        .padding(12)
+        .frame(width: 276)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.20 : 0.92),
+                            Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.11),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
     }
 
     private var activeAgentsStrip: some View {
@@ -6484,8 +6649,10 @@ struct ContentView: View {
         let anyBusy = !pendingSources.isEmpty
         let summaryDot: Color = anyBusy ? .orange : (!connectedAgents.isEmpty ? .green : .secondary.opacity(0.55))
         return Button {
-            showCodingPopover = false
-            showModelPopover.toggle()
+            withAnimation(OfficeMotion.snappy) {
+                showCodingPopover = false
+                showModelPopover.toggle()
+            }
         } label: {
             HStack(spacing: 5) {
                 Circle()
@@ -6514,8 +6681,14 @@ struct ContentView: View {
         .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
         .fixedSize()
         .help("연결된 모델 목록 보기 · 클릭해 @멘션 또는 연결 설정")
-        .popover(isPresented: $showModelPopover, arrowEdge: .top) {
-            VStack(alignment: .leading, spacing: 4) {
+    }
+
+    private var modelPopoverCard: some View {
+        let agents = store.activeDisplayAgents
+        let pendingSources = Set(store.pendingItems.map { $0.source })
+        let connectedAgents = agents.filter { store.isAgentConnected($0.id) || pendingSources.contains($0.id) }
+        let offlineAgents = agents.filter { !store.isAgentConnected($0.id) && !pendingSources.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 4) {
                 if !connectedAgents.isEmpty {
                     Text("연결된 모델")
                         .font(.system(size: 10.5, weight: .bold))
@@ -6525,7 +6698,9 @@ struct ContentView: View {
                     ForEach(connectedAgents) { agent in
                         let isBusy = pendingSources.contains(agent.id)
                         Button {
-                            showModelPopover = false
+                            withAnimation(OfficeMotion.snappy) {
+                                showModelPopover = false
+                            }
                             store.insertMention(for: agent.id)
                         } label: {
                             HStack(spacing: 8) {
@@ -6560,7 +6735,9 @@ struct ContentView: View {
                         .padding(.top, 2)
                     ForEach(offlineAgents) { agent in
                         Button {
-                            showModelPopover = false
+                            withAnimation(OfficeMotion.snappy) {
+                                showModelPopover = false
+                            }
                             store.promptConnectAgent(agent.id)
                         } label: {
                             HStack(spacing: 8) {
@@ -6594,9 +6771,27 @@ struct ContentView: View {
                         .padding(8)
                 }
             }
-            .padding(8)
-            .frame(minWidth: 225)
-        }
+        .padding(10)
+        .frame(width: 236)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.20 : 0.92),
+                            Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.11),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
     }
 
 
