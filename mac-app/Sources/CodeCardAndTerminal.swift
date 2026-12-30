@@ -302,9 +302,10 @@ extension OfficeStore {
     func launchTerminalBuildAndPublish() {
         let notes = buildNotesDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalNotes = notes.isEmpty ? "최신 기능 및 버그 수정" : notes
+        let relayEnv = "AI_OFFICE_RELAY_URL=\(TerminalLauncher.shSingleQuote(relayURL))"
         let cmd = [
             "git -C ~/ai-office pull --rebase --autostash origin main",
-            "bash ~/ai-office/mac-app/publish_to_relay.sh --notes \(TerminalLauncher.shSingleQuote(finalNotes))",
+            "\(relayEnv) bash ~/ai-office/mac-app/publish_to_relay.sh --notes \(TerminalLauncher.shSingleQuote(finalNotes))",
             "open \"$HOME/Applications/AI 비서실.app\"",
         ].joined(separator: " && ")
         if TerminalLauncher.runInTerminal(cmd) {
