@@ -229,7 +229,9 @@ UPDATER = Path(__file__).resolve().parent.parent / "mac-app" / "Sources" / "AppU
 
 def test_updater_checks_signature_before_touching_the_current_app():
     src = UPDATER.read_text(encoding="utf-8")
-    assert src.index('"--verify", "--deep", "--strict", extractedApp.path') < src.index("NSApp.terminate(nil)")
+    # The rollback function above also quits the app (after checking the backup), so look inside the update itself.
+    update = src[src.index("func performAppUpdate()"):]
+    assert update.index('"--verify", "--deep", "--strict", extractedApp.path') < update.index("NSApp.terminate(nil)")
     assert 'newInfo?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier' in src
 
 
