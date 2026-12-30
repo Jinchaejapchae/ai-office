@@ -1,0 +1,88 @@
+name: Deploy poller to Oracle
+
+# Runs the worker tests on every PR that touches the poller, and after a merge
+# to main sends worker/*.py (tests left out) to the Oracle VM, where
+# /usr/local/bin/ai-office-poller-deploy backs up, copies, restarts
+# ai-office-poller and rolls back if it does not stay up. The relay is not touched.
+# Setup: deploy/oracle-poller/README.md
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/*.py"
+      - "deploy/oracle-poller/**"
+      - ".github/workflows/deploy-poller.yml"
+  pull_request:
+    paths:
+      - "worker/**"
+      - "deploy/oracle-poller/**"
+      - ".github/workflows/deploy-poller.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-poller-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest
+      - name: Worker tests
+        working-directory: worker
+        run: python -m pytest -q
+      - name: Deploy script tests
+        working-directory: deploy/oracle-poller
+        run: python -m pytest -q
+
+  deploy:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HOST: ${{ vars.ORACLE_HOST || 'ai-office-relay.duckdns.org' }}
+      DEPLOY_KEY: ${{ secrets.ORACLE_DEPLOY_KEY }}
+      KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+    steps:
+      - name: Check secrets
+        id: ready
+        run: |
+          if [ -z "$DEPLOY_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::warning::ORACLE_DEPLOY_KEY or ORACLE_KNOWN_HOSTS is not set, so nothing was deployed. See deploy/oracle-poller/README.md."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.ready.outputs.ok == 'true'
+      - name: Bundle worker files
+        if: steps.ready.outputs.ok == 'true'
+        run: |
+          cd worker
+          files=$(find . -maxdepth 1 -type f -name '*.py' ! -name 'test_*' ! -name 'conftest.py' -printf '%f\n' | sort)
+          echo "$files"
+          tar -czf "$RUNNER_TEMP/bundle.tgz" $files
+      - name: Deploy over SSH
+        if: steps.ready.outputs.ok == 'true'
+        run: |
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/deploy_key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          ssh -i "$RUNNER_TEMP/deploy_key" \
+              -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+              -o ConnectTimeout=20 \
+              "ubuntu@$HOST" "deploy $GITHUB_SHA" < "$RUNNER_TEMP/bundle.tgz"
+      - name: Remove key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/known_hosts"
