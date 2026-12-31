@@ -638,23 +638,38 @@ struct SmoothWaveDotsView: View {
 
 struct MessageEntranceModifier: ViewModifier {
     let shouldAnimate: Bool
-    @State private var appeared: Bool = false
+    /// nil = 아직 화면에 안 나옴. 처음 나올 때 한 번만 정한다.
+    @State private var appeared: Bool? = nil
 
+    // if/else로 갈라 두면 shouldAnimate가 바뀔 때마다 줄 전체가 새 뷰로 다시 만들어진다(긴 답은 마크다운까지 다시 계산).
+    // 늘 같은 뷰 구조를 쓰고 값만 바꾼다. scaleEffect는 글자를 비트맵으로 늘였다 줄여 흐리고 무거워서 뺐다.
     func body(content: Content) -> some View {
-        if shouldAnimate {
-            content
-                .opacity(appeared ? 1 : 0)
-                .offset(y: appeared ? 0 : 12)
-                .scaleEffect(appeared ? 1 : 0.985, anchor: .bottom)
-                .onAppear {
-                    guard !appeared else { return }
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+        let shown = appeared ?? !shouldAnimate
+        content
+            .opacity(shown ? 1 : 0)
+            .offset(y: shown ? 0 : 10)
+            .onAppear {
+                guard appeared == nil else { return }
+                if shouldAnimate {
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
                         appeared = true
                     }
+                } else {
+                    appeared = true
                 }
-        } else {
-            content
-        }
+            }
+    }
+}
+
+/// 대화 영역 안쪽 폭. 말풍선 최대 폭을 대화 폭에 맞추는 데 쓴다. 0이면 모름(예전 고정 폭 사용).
+private struct FeedContentWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var feedContentWidth: CGFloat {
+        get { self[FeedContentWidthKey.self] }
+        set { self[FeedContentWidthKey.self] = newValue }
     }
 }
 
@@ -807,10 +822,14 @@ struct FeedScrollSectionView: View {
         }
         let newlyAdded = currentIDs.subtracting(knownRowIDs)
         if !newlyAdded.isEmpty {
-            freshAnimatedIDs.formUnion(newlyAdded)
             knownRowIDs.formUnion(newlyAdded)
-            if freshAnimatedIDs.count > 40 {
-                freshAnimatedIDs = newlyAdded
+            // 새로 온 답 몇 개만 움직인다. "이전 대화 더 보기"처럼 수십 개가 한꺼번에 들어올 때
+            // 전부 스프링으로 띄우면 그 순간 눈에 띄게 끊긴다.
+            if newlyAdded.count <= 3 {
+                freshAnimatedIDs.formUnion(newlyAdded)
+                if freshAnimatedIDs.count > 40 {
+                    freshAnimatedIDs = newlyAdded
+                }
             }
             return rows.last(where: { newlyAdded.contains($0.id) && $0.item.source != "web" })
         }
@@ -936,6 +955,8 @@ struct FeedScrollSectionView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
+                                // 창 크기를 끄는 동안 매 픽셀마다 모든 줄을 다시 계산하지 않게 8pt 단위로 끊어 넘긴다.
+                                .environment(\.feedContentWidth, max(0, ((outerGeo.size.width - 32) / 8).rounded(.down) * 8))
                             }
                             .coordinateSpace(name: "feed-scroll")
                             .defaultScrollAnchor(.bottom)

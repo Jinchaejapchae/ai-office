@@ -4671,7 +4671,15 @@ struct EquationBlockView: View {
 struct MessageRowView: View {
     @EnvironmentObject var store: OfficeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.feedContentWidth) private var feedContentWidth
     let item: ChatItem
+
+    /// 비서 답 말풍선 최대 폭: 대화 영역의 85%. 오른쪽 패널을 닫아 대화가 넓어지면 답도 같이 넓어진다.
+    /// 아주 넓은 창에서 한 줄이 너무 길어지지 않게 1040pt에서 멈추고, 좁을 때는 예전 720pt 아래로 줄어든다.
+    private var agentBubbleMaxWidth: CGFloat {
+        guard feedContentWidth > 0 else { return 720 }
+        return min(1040, max(360, (feedContentWidth * 0.85).rounded()))
+    }
 
     private var isOwner: Bool { item.source == "web" }
     private var isPending: Bool {
@@ -4886,6 +4894,8 @@ struct MessageRowView: View {
                 .padding(.horizontal, isOwner ? 13 : 13)
                 .padding(.vertical, isOwner ? 9 : 10)
                 .background {
+                    // 그림자는 말풍선 모양에만 건다. 글자까지 포함한 뷰 전체에 걸면 말풍선마다 화면 밖 렌더가 한 번 더 돌아
+                    // 패널을 여닫거나 스크롤할 때 메시지 수만큼 버벅인다.
                     let accent = store.themePreset.accentColor(colorScheme)
                     if isOwner {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -4899,9 +4909,11 @@ struct MessageRowView: View {
                                     endPoint: .bottom
                                 )
                             )
+                            .shadow(color: accent.opacity(colorScheme == .dark ? 0.20 : 0.11), radius: 8, x: 0, y: 2.5)
                     } else {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.92 : 0.96))
+                            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.26 : 0.055), radius: 7, x: 0, y: 2.5)
                     }
                 }
                 .overlay(
@@ -4923,17 +4935,9 @@ struct MessageRowView: View {
                             lineWidth: 1
                         )
                 )
-                .shadow(
-                    color: isOwner
-                        ? store.themePreset.accentColor(colorScheme).opacity(colorScheme == .dark ? 0.20 : 0.11)
-                        : Color.black.opacity(colorScheme == .dark ? 0.26 : 0.055),
-                    radius: isOwner ? 8 : 7,
-                    x: 0,
-                    y: 2.5
-                )
                 .padding(.leading, isOwner ? 0 : 28)
             }
-            .frame(maxWidth: isOwner ? 580 : 720, alignment: isOwner ? .trailing : .leading)
+            .frame(maxWidth: isOwner ? 580 : agentBubbleMaxWidth, alignment: isOwner ? .trailing : .leading)
 
             if !isOwner { Spacer(minLength: 24) }
         }
@@ -6779,8 +6783,10 @@ struct ContentView: View {
         .padding(12)
         .frame(width: 276)
         .background(
+            // 그림자는 카드 모양에만: 안에서 로고가 계속 움직여도 큰 그림자를 매 프레임 다시 그리지 않는다.
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -6796,7 +6802,6 @@ struct ContentView: View {
                     lineWidth: 1
                 )
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
     }
 
     private var activeAgentsStrip: some View {
@@ -6937,8 +6942,10 @@ struct ContentView: View {
         .padding(10)
         .frame(width: 320)  // 사용량 줄("5시간 한도 · 약 4시간 9분 후 초기화  97% 남음")이 한 줄에 들어가게
         .background(
+            // 그림자는 카드 모양에만: 안에서 로고가 계속 움직여도 큰 그림자를 매 프레임 다시 그리지 않는다.
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -6954,7 +6961,6 @@ struct ContentView: View {
                     lineWidth: 1
                 )
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
     }
 
 
