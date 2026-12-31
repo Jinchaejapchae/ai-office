@@ -807,10 +807,10 @@ def test_auto_muse_fast_backend_and_room_addressing(monkeypatch):
     monkeypatch.setattr(responder, "_gemini_key", lambda: "fake-gemini-key")
     monkeypatch.setattr(responder, "_openai_key", lambda: None)
 
-    # Default prefers free/subscription CLIs before billed API keys
+    # Default prefers subscription CLIs, the quickest first, before API keys
     order = responder.order_for("muse")
-    assert order[:3] == ["gemini", "agy", "claude"]
-    assert order.index("gemini_api") > order.index("claude")
+    assert order[:3] == ["claude", "gemini", "agy"]
+    assert order.index("gemini_api") > order.index("agy")
 
     # Explicit opt-in AI_OFFICE_PREFER_API=1 prioritizes gemini_api
     monkeypatch.setenv("AI_OFFICE_PREFER_API", "1")
@@ -975,7 +975,7 @@ def test_auto_responder_injects_active_skills_into_system_prompt():
         {"name": "심층 리서치", "description": "근거와 출처 정리", "instructions": "비교표를 꼭 포함해라."},
         {"name": "Context7", "kind": "mcp", "description": "공식 문서", "instructions": "최신 문서 기준으로 답한다."},
     ]
-    prompt = responder.system_prompt("muse", must_answer=True, room="guestroom", active_skills=skills)
+    prompt = responder.system_prompt("claude", must_answer=True, room="guestroom", active_skills=skills)
     assert "심층 리서치" in prompt
     assert "비교표를 꼭 포함해라." in prompt
     assert "Context7" in prompt
@@ -1183,3 +1183,85 @@ def test_usage_report_once_summarizes_results(monkeypatch, tmp_path):
     monkeypatch.setattr(poller, "_request_json", fake)
     line = poller.usage_report_once("https://r", "k", ["claude", "antigravity"])
     assert "claude ok" in line and "antigravity 실패(RuntimeError: HTTP 403)" in line
+
+
+def _capture_cli(monkeypatch, reply="답"):
+    calls = []
+    monkeypatch.setattr(responder, "_find_binary", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(responder, "_run_cli", lambda cmd, timeout, stdin_text=None: calls.append(cmd) or reply)
+    for name in ("AI_OFFICE_MUSE_BACKEND", "AI_OFFICE_PREFER_API"):
+        monkeypatch.delenv(name, raising=False)
+    return calls
+
+
+def test_muse_uses_light_claude_with_effort_by_question(monkeypatch):
+    calls = _capture_cli(monkeypatch)
+    for message in ("안녕 뮤즈", "사과 3개에 2000원이면 5개는?"):
+        assert responder.generate_reply({"source": "muse", "room": "lee", "message": message}) == ("claude", "답")
+    simple, hard = calls
+    for cmd in calls:
+        assert cmd[0] == "/bin/claude"
+        assert cmd[cmd.index("--tools") + 1] == "WebSearch"
+        assert cmd[cmd.index("--setting-sources") + 1] == ""
+        assert cmd[cmd.index("--model") + 1] == responder.MUSE_CLAUDE_MODEL
+        assert "--strict-mcp-config" in cmd
+        assert cmd[-6:] == responder.claude_perms.chat_permission_args()
+    assert simple[simple.index("--effort") + 1] == "low"
+    assert "--effort" not in hard
+
+
+def test_guest_muse_does_not_start_with_claude():
+    # The Claude CLI adds the owner's account e-mail to the prompt.
+    assert responder.order_for("muse", "guest1")[:3] == ["gemini", "agy", "claude"]
+
+
+def test_muse_prompt_offers_no_connected_apps():
+    skills = [{"kind": "mcp", "name": "캘린더앱", "description": "일정"}, {"kind": "skill", "name": "요약법", "description": "세 줄"}]
+    muse = responder.system_prompt("muse", active_skills=skills)
+    assert "캘린더앱" not in muse and "요약법" in muse and "@클로드 에게 넘겨라" in muse
+    claude = responder.system_prompt("claude", active_skills=skills)
+    assert "캘린더앱" in claude and "뮤즈 전용 규칙" not in claude
+
+
+def test_muse_reads_only_the_rooms_attachments(monkeypatch, tmp_path):
+    calls = _capture_cli(monkeypatch)
+    responder._call_claude_light("hi", extra_dirs=[tmp_path])
+    assert calls[0][calls[0].index("--tools") + 1] == "WebSearch,Read"
+    assert calls[0][calls[0].index("--add-dir") + 1] == str(tmp_path)
+
+
+def test_muse_falls_back_to_agy_when_light_claude_fails(monkeypatch):
+    calls = []
+    monkeypatch.setattr(responder, "_find_binary", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        responder, "_run_cli",
+        lambda cmd, timeout, stdin_text=None: calls.append(cmd[0]) or ("안티 답" if cmd[0] == "/bin/agy" else None),
+    )
+    for name in ("AI_OFFICE_MUSE_BACKEND", "AI_OFFICE_PREFER_API"):
+        monkeypatch.delenv(name, raising=False)
+    assert responder.generate_reply({"source": "muse", "room": "lee", "message": "안녕"}) == ("agy", "안티 답")
+    assert calls == ["/bin/claude", "/bin/gemini", "/bin/agy"]
+
+
+@pytest.mark.parametrize("message, expected", [
+    ("안녕", False),
+    ("@뮤즈 좋은 아침!", False),
+    ("오늘 저녁 메뉴 하나만 추천해줘", False),
+    ("고마워 수고했어", False),
+    ("@뮤즈 안녕하세요! 고마워요 ㅎㅎ", False),
+    ("왜 그런거야?", True),
+    ("이직해도 괜찮아?", True),
+    ("약 두 개 같이 먹어도 돼?", True),
+    ("고마워, 근데 테슬라 살까 말까?", True),
+    ("응 그렇게 해줘", True),
+    ("ㅋㅎ오늘 " * 20 + "x", True),  # must not take long either
+    ("둘 중에 어느 게 나아?", True),
+    ("그 말이 맞아?", True),
+    ("A가 B보다 크고 B가 C보다 크면 제일 작은 건 뭐야? 순서대로 말해줘", True),
+    ("노트북 16GB와 32GB 비교해줘", True),
+    ("갑, 을, 병 중 한 명만 거짓말을 해. 갑: 을은 거짓말쟁이야. 을: 병은 참말만 해. 병: 갑이 거짓말쟁이야. 누가 거짓말해?", True),
+])
+def test_needs_reasoning(message, expected):
+    assert responder._needs_reasoning({"answer_to": [message]}) is expected
+
+

@@ -44,6 +44,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 import cli_run  # noqa: E402
+import private_email  # noqa: E402
 DEFAULT_RELAY_URL = os.environ.get("AI_OFFICE_RELAY_URL", "http://localhost:8000").rstrip("/")
 DEFAULT_SOURCE = os.environ.get("AI_OFFICE_SOURCE", "antigravity").strip() or "antigravity"
 DEFAULT_KEY_FILE = Path(os.environ.get("AI_OFFICE_KEY_FILE", Path.home() / ".config" / "ai-office" / "api_key"))
@@ -440,12 +441,12 @@ def upload_attachment(relay_url: str, api_key: str, file_path: Path, room: str =
     path = Path(file_path)
     if not path.is_file():
         return None
-    raw_bytes = path.read_bytes()
+    raw_bytes = private_email.mask_file(path.read_bytes(), room)
     if not raw_bytes:
         return None
     ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     boundary = f"----AIOfficeBoundary{uuid.uuid4().hex}"
-    safe_name = path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+    safe_name = private_email.mask_text(path.name, room).replace('"', "_").replace("\r", "").replace("\n", "")
     body = (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
@@ -807,6 +808,7 @@ def process_once(
         else:
             att_ids: list[str] = []
             item_room_name = str(item.get("room") or "").strip()
+            reply = private_email.mask_text(reply, item_room_name)
             for fpath in (output_files or []):
                 att_id = upload_attachment(relay_url, api_key, fpath, room=item_room_name)
                 if att_id:
