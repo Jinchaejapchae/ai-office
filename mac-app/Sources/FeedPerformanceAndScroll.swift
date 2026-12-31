@@ -756,6 +756,10 @@ struct FeedScrollSectionView: View {
     @State private var hasHydratedFeed: Bool = false
     @State private var knownRowIDs: Set<String> = []
     @State private var freshAnimatedIDs: Set<String> = []
+    /// 말풍선 폭 계산에 쓰는 대화 폭. 사이드바가 열리고 닫히는 동안에는 그대로 두고,
+    /// 움직임이 멈춘 뒤 한 번만(애니메이션 없이) 새 폭으로 바꾼다.
+    @State private var settledFeedWidth: CGFloat = 0
+    @State private var feedWidthSettleTask: Task<Void, Never>?
     @State private var visibleWindowCount: Int = 60
     @State private var suppressUnpinUntil: Date = .distantPast
 
@@ -864,6 +868,7 @@ struct FeedScrollSectionView: View {
 
                 GeometryReader { outerGeo in
                     let viewportHeight = outerGeo.size.height
+                    let measuredFeedWidth = max(0, ((outerGeo.size.width - 32) / 8).rounded(.down) * 8)
                     ScrollViewReader { proxy in
                         ZStack(alignment: .bottomTrailing) {
                             ScrollView {
@@ -955,10 +960,29 @@ struct FeedScrollSectionView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
-                                // 창 크기를 끄는 동안 매 픽셀마다 모든 줄을 다시 계산하지 않게 8pt 단위로 끊어 넘긴다.
-                                .environment(\.feedContentWidth, max(0, ((outerGeo.size.width - 32) / 8).rounded(.down) * 8))
+                                // 사이드바 스프링 동안 폭이 프레임마다 바뀌면 모든 답의 글자를 매 프레임 다시 줄바꿈해서
+                                // 사이드바 움직임이 크게 느려진다. 그래서 멈춘 뒤 정해진 폭(settledFeedWidth)만 넘긴다.
+                                .environment(\.feedContentWidth, settledFeedWidth)
                             }
                             .coordinateSpace(name: "feed-scroll")
+                            .onAppear {
+                                if settledFeedWidth == 0 { settledFeedWidth = measuredFeedWidth }
+                            }
+                            .onChange(of: measuredFeedWidth) { _, newWidth in
+                                feedWidthSettleTask?.cancel()
+                                if settledFeedWidth == 0 {
+                                    settledFeedWidth = newWidth
+                                    return
+                                }
+                                feedWidthSettleTask = Task { @MainActor in
+                                    // 사이드바 스프링(약 0.3초)과 창 크기 끌기가 끝날 때까지 기다린다.
+                                    try? await Task.sleep(nanoseconds: 380_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    var t = Transaction()
+                                    t.disablesAnimations = true
+                                    withTransaction(t) { settledFeedWidth = newWidth }
+                                }
+                            }
                             .defaultScrollAnchor(.bottom)
                             .id("feed-scroll-\(store.currentSessionID)")
                             .onPreferenceChange(BottomNearPreferenceKey.self) { near in
