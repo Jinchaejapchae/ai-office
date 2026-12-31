@@ -906,10 +906,6 @@ def process_once(
             finish(item, "pass")
         elif out:
             finish(item, "replied", out, output_files=out_files)
-            if source == "muse":
-                import usage_meter  # local import keeps the poller CLI usable without it
-
-                usage_meter.record("muse")
         else:
             # Answer anyway: a silent failure would hold the floor and look like nobody heard.
             notify_macos(f"AI 비서실 ({source})", f"자동응답 실패 · 새 지시: {msg[:70]}")

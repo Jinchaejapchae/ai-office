@@ -1286,6 +1286,8 @@ def generate_reply_with_files(
             if reply == "__PASS__" and must_answer:
                 errors.append(f"{name}: passed on a message that needs an answer")
             elif reply:
+                if source == "muse":
+                    usage_meter.record("muse", via=name)  # 뮤즈 줄에 실제로 답한 모델의 한도를 보여 주려고
                 return (name, reply, [])
         except Exception as exc:
             errors.append(f"{name}: {exc}")

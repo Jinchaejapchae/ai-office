@@ -1211,6 +1211,7 @@ struct AgentUsageEntry: Codable, Equatable {
     let today: AgentUsageCounts?
     let this_month: AgentUsageCounts?
     let limits: [AgentUsageLimit]?
+    let via: String?  // 뮤즈가 실제로 답한 모델의 줄 이름(claude·gemini·antigravity·gpt)
 }
 
 /// 모델 메뉴 한 줄에 보일 사용량. bar는 남은 %(없으면 막대 없이 숫자만).
@@ -2346,9 +2347,13 @@ final class OfficeStore: ObservableObject {
 
     func modelUsageInfo(for agentID: String) -> ModelUsageInfo? {
         guard let info = ModelUsageFormat.info(usage: agentUsage[agentID], status: agentStatusEntries[agentID]) else { return nil }
-        if agentID == "muse" && info.bar == nil {
-            // 뮤즈는 따로 한도가 없고, 가벼운 Claude로 먼저 답해 Claude 한도를 같이 쓴다.
-            return ModelUsageInfo(bar: nil, text: info.text, sub: "Claude 한도를 같이 써요", low: false)
+        if agentID == "muse" {
+            // 뮤즈는 따로 한도가 없고, 실제로 답한 모델(via)의 한도를 같이 보여 준다.
+            let labels = ["claude": "Claude", "gemini": "Gemini", "antigravity": "Antigravity", "gpt": "ChatGPT"]
+            if let label = labels[agentUsage[agentID]?.via ?? ""] {
+                return ModelUsageInfo(bar: info.bar, text: info.text,
+                                      sub: info.bar == nil ? "\(label)로 답해요" : "\(label) · \(info.sub)", low: info.low)
+            }
         }
         return info
     }
