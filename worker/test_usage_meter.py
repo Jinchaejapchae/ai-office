@@ -118,3 +118,56 @@ def test_note_limits_stores_without_counting_and_clears(tmp_path):
     assert um.snapshot(path=path)["gemini"]["limits"] == []
     um.record("muse", path=path)
     assert um.snapshot(path=path)["muse"]["today"]["calls"] == 1
+
+
+AGY_USAGE = """Quota:
+Gemini Models          Weekly Limit Remaining     14%   2027-01-03 23:43 UTC
+Gemini Models          Five Hour Limit Remaining  100%  2026-12-31 13:56 UTC
+Claude and GPT models  Weekly Limit Remaining     100%
+Claude and GPT models  Five Hour Limit Remaining  100%
+"""
+
+
+def test_agy_quota_limits_reads_the_model_group():
+    gem = um.agy_quota_limits(AGY_USAGE, "gemini-4-neon")
+    assert gem == [
+        {"window": "seven_day", "used_percent": 86.0, "resets_at": "2027-01-03T23:43:00+00:00"},
+        {"window": "five_hour", "used_percent": 0.0, "resets_at": "2026-12-31T13:56:00+00:00"},
+    ]
+    other = um.agy_quota_limits(AGY_USAGE, "claude-sonnet")
+    assert [lim["resets_at"] for lim in other] == [None, None]
+    assert um.agy_quota_limits("no quota here") == []
+
+
+def test_refresh_agy_limits_stores_limits(monkeypatch, tmp_path):
+    import subprocess
+    import shutil
+    path = tmp_path / "usage.json"
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/agy")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, AGY_USAGE, ""))
+    assert um.refresh_agy_limits("gemini-4-neon", path=path)
+    assert um.snapshot(path=path)["antigravity"]["limits"][0]["used_percent"] == 86.0
+
+
+def test_codex_session_limits_reads_and_deletes_only_this_run(tmp_path):
+    import json as _json
+    import time as _time
+    work = tmp_path / "ai-office-x1"  # already removed, like a finished run's temp folder
+    day = tmp_path / "home" / "sessions" / "2026" / "12" / "31"
+    day.mkdir(parents=True)
+    rl = {"limit_id": "codex", "primary": {"used_percent": 7.0, "window_minutes": 43200, "resets_at": 1799806203},
+          "secondary": None, "plan_type": "free"}
+    ours = day / "rollout-a.jsonl"
+    ours.write_text("\n".join([
+        _json.dumps({"type": "session_meta", "payload": {"id": "a", "cwd": str(work)}}),
+        _json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": rl}}),
+    ]))
+    other = day / "rollout-b.jsonl"
+    other.write_text(_json.dumps({"type": "session_meta", "payload": {"id": "b", "cwd": "/elsewhere"}}))
+    running = tmp_path / "ai-office-x2"
+    running.mkdir()
+    live = day / "rollout-c.jsonl"
+    live.write_text(_json.dumps({"type": "session_meta", "payload": {"id": "c", "cwd": str(running)}}))
+    limits = um.codex_session_limits(_time.time() - 1, home=tmp_path / "home")
+    assert limits == [{"window": "monthly", "used_percent": 7.0, "resets_at": "2027-01-13T02:10:03+00:00"}]
+    assert not ours.exists() and other.exists() and live.exists()

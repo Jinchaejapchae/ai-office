@@ -13,6 +13,7 @@ import contextlib
 import datetime as _dt
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterable
@@ -273,6 +274,140 @@ def note_limits(
             _save(path, data)
     except OSError:
         return
+
+
+_AGY_QUOTA_RE = re.compile(
+    r"^\s*(?P<group>.+?)\s{2,}(?P<window>Weekly|Five Hour) Limit Remaining\s+(?P<left>\d{1,3})%"
+    r"(?:\s+(?P<reset>\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?: UTC)?)?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AGY_WINDOW = {"weekly": "seven_day", "five hour": "five_hour"}
+
+
+def agy_quota_limits(text: str, model: str = "") -> list[dict[str, Any]]:
+    """`agy usage` 출력에서 지금 쓰는 모델 묶음(Gemini 또는 Claude·GPT)의 한도만 읽는다."""
+    want_other = any(k in (model or "").lower() for k in ("claude", "gpt"))
+    limits = []
+    for m in _AGY_QUOTA_RE.finditer(text or ""):
+        group = m["group"].lower()
+        if ("gemini" in group) == want_other:
+            continue
+        reset = None
+        if m["reset"]:
+            try:
+                reset = _dt.datetime.strptime(m["reset"], "%Y-%m-%d %H:%M").replace(tzinfo=_dt.timezone.utc).isoformat()
+            except ValueError:
+                reset = None
+        left = min(100, int(m["left"]))
+        limits.append({"window": _AGY_WINDOW[m["window"].lower()], "used_percent": float(100 - left), "resets_at": reset})
+    return limits[:MAX_LIMITS]
+
+
+def refresh_agy_limits(model: str = "", *, path: Path | None = None, timeout: int = 20) -> bool:
+    """모델을 부르지 않고 `agy usage`로 Antigravity 남은 한도를 읽어 둔다. 읽었으면 True."""
+    if os.environ.get("AI_OFFICE_AGY_USAGE", "1").strip() == "0":
+        return False
+    import shutil
+    import subprocess
+
+    binary = shutil.which("agy") or next(
+        (str(p) for p in (Path.home() / ".local/bin/agy", Path("/usr/local/bin/agy")) if p.exists()), None
+    )
+    if not binary:
+        return False
+    try:
+        proc = subprocess.run([binary, "usage"], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    limits = agy_quota_limits(proc.stdout, model)
+    if not limits:
+        return False
+    note_limits("agy", limits, path=path)
+    return True
+
+
+_CODEX_WINDOWS = {300: "five_hour", 1440: "daily", 10080: "seven_day", 43200: "monthly"}
+
+
+def codex_rate_limits(rate_limits: Any) -> list[dict[str, Any]]:
+    """Codex 세션 기록의 rate_limits(primary·secondary)를 메뉴 한도로 바꾼다."""
+    if not isinstance(rate_limits, dict):
+        return []
+    limits = []
+    for key in ("primary", "secondary"):
+        lim = rate_limits.get(key)
+        if not isinstance(lim, dict) or lim.get("used_percent") is None:
+            continue
+        try:
+            used = float(lim["used_percent"])
+            minutes = int(lim.get("window_minutes") or 0)
+        except (TypeError, ValueError):
+            continue
+        # Codex already gives 0–100, so 0.5 means half a percent (no 0–1 guess here).
+        limits.append({"window": _CODEX_WINDOWS.get(minutes, key),
+                       "used_percent": round(min(100.0, max(0.0, used)), 1),
+                       "resets_at": _iso_from_any(lim.get("resets_at"))})
+    return limits[:MAX_LIMITS]
+
+
+def codex_session_limits(since: float, *, home: Path | None = None) -> list[dict[str, Any]]:
+    """비서실이 끝낸 Codex 실행의 세션 기록에서 한도를 읽고 그 기록 파일은 지운다.
+
+    비서실 실행은 임시 폴더 ai-office-*에서 돌고 끝나면 그 폴더가 지워진다. cwd가 그런 폴더이고
+    이미 없어진 기록만 건드리므로, 사용자의 다른 Codex 기록이나 아직 도는 실행은 그대로 둔다.
+    """
+    root = home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    sessions = root / "sessions"
+    if not sessions.is_dir():
+        return []
+    limits: list[dict[str, Any]] = []
+    for f in sessions.glob("*/*/*/rollout-*.jsonl"):
+        try:
+            if f.stat().st_mtime < since - 5:
+                continue
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        try:
+            meta = json.loads(lines[0]) if lines else {}
+        except ValueError:
+            continue
+        cwd = ((meta.get("payload") or {}).get("cwd") if isinstance(meta, dict) else None) or ""
+        if not cwd or not Path(cwd).name.startswith("ai-office-") or Path(cwd).exists():
+            continue
+        for line in reversed(lines):
+            if "rate_limits" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            found = _find_key(obj, "rate_limits")
+            if found is not None:
+                limits = codex_rate_limits(found)
+                break
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    return limits
+
+
+def _find_key(obj: Any, key: str) -> Any:
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            got = _find_key(v, key)
+            if got is not None:
+                return got
+    elif isinstance(obj, list):
+        for v in obj:
+            got = _find_key(v, key)
+            if got is not None:
+                return got
+    return None
 
 
 def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> dict[str, dict[str, Any]]:

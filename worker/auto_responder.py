@@ -34,6 +34,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import urllib.error
 import urllib.parse
@@ -876,11 +877,21 @@ def _call_codex(full_prompt: str, timeout: int = 120, *, images: list[Path] | No
     if not bin_path:
         return None
     image_args = [f"--image={p}" for p in images or []]
-    return _run_cli(
-        [bin_path, "exec", *image_args, "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", *CODEX_NO_FILE_ACCESS, "-"],
-        timeout,
-        stdin_text=full_prompt + CODEX_NO_FILES_NOTE,
-    )
+    # Without --ephemeral Codex writes a session file holding its rate limits; we read it for the
+    # model menu and delete it at once. AI_OFFICE_CODEX_LIMITS=0 keeps the old no-file run.
+    read_limits = os.environ.get("AI_OFFICE_CODEX_LIMITS", "1").strip() != "0"
+    cmd = [bin_path, "exec", *image_args, "--skip-git-repo-check", "--sandbox", "read-only",
+           *([] if read_limits else ["--ephemeral"]), *CODEX_NO_FILE_ACCESS, "-"]
+    started = time.time()
+    out = _run_cli(cmd, timeout, stdin_text=full_prompt + CODEX_NO_FILES_NOTE)
+    if read_limits:
+        try:
+            limits = usage_meter.codex_session_limits(started)
+        except Exception:  # noqa: BLE001 - usage must never break replies
+            limits = []
+        if limits:
+            usage_meter.note_limits("codex", limits)
+    return out
 
 
 def _call_codex_for_item(item: dict[str, Any], system: str) -> str | None:
