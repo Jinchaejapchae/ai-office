@@ -1,0 +1,92 @@
+import datetime as dt
+import json
+
+import usage_meter as um
+
+KST = dt.timezone(dt.timedelta(hours=9))
+
+
+def _stream(*events):
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+def test_split_claude_stream_returns_result_line_and_limits():
+    result = {"type": "result", "result": "안녕하세요", "session_id": "s1",
+              "usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 7}}
+    out = _stream(
+        {"type": "system", "subtype": "init"},
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour",
+                                                         "utilization": 0.38, "resetsAt": 1798700000}},
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "seven_day",
+                                                         "utilization": 81, "resetsAt": "2027-01-04T00:00:00Z"}},
+        result,
+    )
+    line, limits = um.split_claude_stream(out)
+    assert json.loads(line)["result"] == "안녕하세요"
+    by = {lim["window"]: lim for lim in limits}
+    assert by["five_hour"]["used_percent"] == 38.0
+    assert by["five_hour"]["resets_at"].startswith("2026-12-31")
+    assert by["seven_day"]["used_percent"] == 81.0
+    assert um.claude_tokens(line) == (100, 7)
+
+
+def test_split_claude_stream_keeps_plain_json_and_text():
+    plain = json.dumps({"result": "hi", "session_id": "s"})
+    assert um.split_claude_stream(plain) == (plain, [])
+    assert um.split_claude_stream("그냥 글") == ("그냥 글", [])
+
+
+def test_rejected_without_utilization_counts_as_full():
+    limits = um.claude_rate_limits([json.dumps(
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"}})])
+    assert limits == [{"window": "five_hour", "used_percent": 100.0, "resets_at": None}]
+
+
+def test_record_and_snapshot_roll_over_days_and_drop_past_limits(tmp_path):
+    path = tmp_path / "usage.json"
+    day1 = dt.datetime(2026, 12, 31, 10, 0, tzinfo=KST)
+    um.record("claude", input_tokens=100, output_tokens=20, path=path, now=day1,
+              limits=[{"window": "five_hour", "used_percent": 40.0, "resets_at": "2026-12-31T03:00:00+00:00"}])
+    um.record("claude", input_tokens=50, output_tokens=5, path=path, now=day1)
+    um.record("gemini_api", input_tokens=7, output_tokens=3, path=path, now=day1)
+    um.record("unknown", path=path, now=day1)
+    snap = um.snapshot(path=path, now=day1)
+    assert snap["claude"]["today"] == {"calls": 2, "input_tokens": 150, "output_tokens": 25}
+    assert snap["claude"]["limits"][0]["used_percent"] == 40.0
+    assert snap["gemini"]["this_month"]["calls"] == 1
+    assert set(snap) == {"claude", "gemini"}
+
+    later = dt.datetime(2027, 1, 1, 9, 0, tzinfo=KST)
+    snap2 = um.snapshot(path=path, now=later)
+    assert snap2["claude"]["today"]["calls"] == 0
+    assert snap2["claude"]["this_month"]["calls"] == 0
+    assert snap2["claude"]["limits"] == []
+
+
+def test_report_filters_sources_and_swallows_errors(tmp_path):
+    path = tmp_path / "usage.json"
+    um.record("claude", path=path)
+    um.record("agy", path=path)
+    sent = []
+
+    def post(payload):
+        if payload["source"] == "antigravity":
+            raise RuntimeError("relay down")
+        sent.append(payload)
+
+    assert um.report(post, ["claude", "antigravity"], path=path) == 1
+    assert sent[0]["source"] == "claude" and sent[0]["today"]["calls"] == 1
+    assert um.report(post, ["gpt"], path=path) == 0
+
+
+def test_meter_can_be_turned_off(tmp_path, monkeypatch):
+    path = tmp_path / "usage.json"
+    monkeypatch.setenv("AI_OFFICE_USAGE_METER", "0")
+    um.record("claude", path=path)
+    assert not path.exists()
+
+
+def test_gemini_tokens_reads_usage_metadata():
+    data = {"usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 30, "thoughtsTokenCount": 5}}
+    assert um.gemini_tokens(data) == (12, 35)
+    assert um.gemini_tokens({}) == (0, 0)

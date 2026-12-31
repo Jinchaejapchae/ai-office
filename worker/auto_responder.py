@@ -46,6 +46,7 @@ import attachment_text  # noqa: E402
 import claude_perms  # noqa: E402
 import cli_run  # noqa: E402
 import doc_extract  # noqa: E402
+import usage_meter  # noqa: E402
 
 DEFAULT_ORDER = ("agy", "gemini", "claude", "gemini_api", "mlx", "ollama")
 EXTRA_BIN_DIRS = (
@@ -450,6 +451,22 @@ def _is_simple_chat(item: dict[str, Any]) -> bool:
     return True
 
 
+def _counted(backend: str):
+    """Count one answer for the model menu's usage. CLI text output carries no token numbers."""
+    def wrap(fn):
+        def inner(*args, **kwargs):
+            out = fn(*args, **kwargs)
+            if out:
+                usage_meter.record(backend)
+            return out
+        inner.__name__ = fn.__name__
+        inner.__doc__ = fn.__doc__
+        inner.__wrapped__ = fn
+        return inner
+    return wrap
+
+
+@_counted("agy")
 def _call_agy(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra_dirs: list[Path] | None = None) -> str | None:
     bin_path = _find_binary("agy")
     if not bin_path:
@@ -476,6 +493,7 @@ def _call_agy(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra
         return _run_cli([bin_path, "--mode=plan", "--output-format", "text", *perms, *dir_args, "-p", prompt], timeout)
 
 
+@_counted("claude")
 def _call_claude(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra_dirs: list[Path] | None = None) -> str | None:
     bin_path = _find_binary("claude")
     if not bin_path:
@@ -608,6 +626,8 @@ def _call_gemini_api(
                         raise
             else:
                 data = _http_json(endpoint, payload=base_payload, timeout=timeout, headers={"x-goog-api-key": key})
+            inp, out_tokens = usage_meter.gemini_tokens(data)
+            usage_meter.record("gemini_api", input_tokens=inp, output_tokens=out_tokens)
             candidates = data.get("candidates") or [{}]
             parts = (candidates[0].get("content") or {}).get("parts") or []
             reply = _clean_reply("".join(str(p.get("text") or "") for p in parts if not p.get("thought")))
@@ -759,6 +779,7 @@ CODEX_NO_FILES_NOTE = (
 )
 
 
+@_counted("codex")
 def _call_codex(full_prompt: str, timeout: int = 120, *, images: list[Path] | None = None) -> str | None:
     bin_path = _find_binary("codex")
     if not bin_path:
