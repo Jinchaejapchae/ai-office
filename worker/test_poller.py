@@ -1280,3 +1280,16 @@ def test_report_limit_status_posts_only_changes(monkeypatch):
         {"source": "claude", "status": "ok"},
     ]
     assert sent[0][0] == "https://r/api/chat/agent-status"
+
+
+def test_gemini_spend_cap_marks_monthly_limit(monkeypatch, tmp_path):
+    import io
+    import urllib.error
+    import usage_meter
+    monkeypatch.setenv("AI_OFFICE_USAGE_FILE", str(tmp_path / "usage.json"))
+    body = b'{"error":{"code":429,"message":"Your project has reached its spend cap for this month."}}'
+    err = urllib.error.HTTPError("https://x", 429, "Too Many Requests", {}, io.BytesIO(body))
+    responder._note_gemini_spend_cap(err)
+    lim = usage_meter.snapshot()["gemini"]["limits"][0]
+    assert lim["window"] == "monthly" and lim["used_percent"] == 100.0
+    responder._GEMINI_SPEND_CAPPED.clear()

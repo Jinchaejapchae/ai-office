@@ -103,3 +103,15 @@ def test_unified_windows_from_real_cli_output():
     assert by["five_hour"]["used_percent"] == 2.0
     assert by["seven_day"]["used_percent"] == 1.0
     assert by["seven_day"]["resets_at"].startswith("2027-01-0")
+
+
+def test_note_limits_stores_without_counting_and_clears(tmp_path):
+    path = tmp_path / "usage.json"
+    um.note_limits("gemini_api", [{"window": "monthly", "used_percent": 100.0, "resets_at": None}], path=path)
+    snap = um.snapshot(path=path)
+    assert snap["gemini"]["today"]["calls"] == 0
+    assert snap["gemini"]["limits"][0]["used_percent"] == 100.0
+    um.note_limits("gemini_api", [], path=path)
+    assert um.snapshot(path=path)["gemini"]["limits"] == []
+    um.record("muse", path=path)
+    assert um.snapshot(path=path)["muse"]["today"]["calls"] == 1

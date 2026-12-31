@@ -1287,10 +1287,16 @@ struct ModelUsageRow: View {
                 Text(info.sub)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(0)
                 Spacer(minLength: 6)
                 Text(info.text)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(info.low ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(1)
             }
             if let bar = info.bar {
                 GeometryReader { geo in
@@ -2337,7 +2343,12 @@ final class OfficeStore: ObservableObject {
     }
 
     func modelUsageInfo(for agentID: String) -> ModelUsageInfo? {
-        ModelUsageFormat.info(usage: agentUsage[agentID], status: agentStatusEntries[agentID])
+        guard let info = ModelUsageFormat.info(usage: agentUsage[agentID], status: agentStatusEntries[agentID]) else { return nil }
+        if agentID == "muse" && info.bar == nil {
+            // 뮤즈는 따로 한도가 없고, 가벼운 Claude로 먼저 답해 Claude 한도를 같이 쓴다.
+            return ModelUsageInfo(bar: nil, text: info.text, sub: "Claude 한도를 같이 써요", low: false)
+        }
+        return info
     }
 
     func isAgentConnected(_ agentID: String) -> Bool {
@@ -6917,7 +6928,7 @@ struct ContentView: View {
                 }
             }
         .padding(10)
-        .frame(width: 236)
+        .frame(width: 320)  // 사용량 줄("5시간 한도 · 약 4시간 9분 후 초기화  97% 남음")이 한 줄에 들어가게
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))

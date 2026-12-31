@@ -32,7 +32,8 @@ def usage_file() -> Path:
     return Path(config) / "usage.json"
 
 
-BACKEND_SOURCE = {"claude": "claude", "agy": "antigravity", "codex": "gpt", "gemini_api": "gemini"}
+# gemini_api counts the Gemini CLI too: both show as one Gemini row. muse counts 뮤즈's own answers.
+BACKEND_SOURCE = {"claude": "claude", "agy": "antigravity", "codex": "gpt", "gemini_api": "gemini", "muse": "muse"}
 WINDOW_NAMES = {"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "primary", "secondary", "daily", "monthly"}
 MAX_LIMITS = 4
 
@@ -244,6 +245,30 @@ def record(
             if limits:
                 entry["limits"] = [lim for lim in limits if isinstance(lim, dict)][:MAX_LIMITS]
                 entry["limits_at"] = now.astimezone(_dt.timezone.utc).isoformat()
+            data[backend] = entry
+            _save(path, data)
+    except OSError:
+        return
+
+
+def note_limits(
+    backend: str,
+    limits: list[dict[str, Any]],
+    *,
+    path: Path | None = None,
+    now: _dt.datetime | None = None,
+) -> None:
+    """Store limits without counting an answer (a refused call, e.g. a spend cap). [] clears them."""
+    if backend not in BACKEND_SOURCE or os.environ.get("AI_OFFICE_USAGE_METER", "1").strip() == "0":
+        return
+    path = path or usage_file()
+    now = now or _now()
+    try:
+        with _locked_file(path):
+            data = _load(path)
+            entry = _rolled(dict(data.get(backend) or {}), now)
+            entry["limits"] = [lim for lim in limits if isinstance(lim, dict)][:MAX_LIMITS]
+            entry["limits_at"] = now.astimezone(_dt.timezone.utc).isoformat()
             data[backend] = entry
             _save(path, data)
     except OSError:
