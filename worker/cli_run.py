@@ -7,7 +7,10 @@ subprocess.run 대신 run()을 쓴다. job() 밖에서는 시간 제한만 있�
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
+import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -15,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
+from zoneinfo import ZoneInfo
 
 CHAT_TIMEOUT_SEC = 120  # 이 이하로 부르면 일반 대화, 넘으면 코드·로컬 작업
 CHAT_BUDGET_SEC = 180  # 대화 답변 하나: 재시도와 다른 비서로 넘어가는 시간까지 합쳐서
@@ -37,12 +41,79 @@ class Cancelled(BaseException):
     """사용자가 중지함. 다음 비서로 넘기는 `except Exception`에 잡히지 않도록 BaseException이다."""
 
 
+# CLI가 '지금은 더 답할 수 없다'고 알리는 문구. 잠깐 뒤 풀리는 서버 제한(429, temporarily limiting)은 넣지 않는다.
+LIMIT_RE = re.compile(
+    r"You['’]ve hit your [^\n·\"]{0,40}?(?:limit|budget)"
+    r"|Claude AI usage limit reached"
+    r"|Credit balance (?:is )?too low"
+    r"|exhausted your daily quota"
+    r"|exceeded your current quota",
+    re.IGNORECASE,
+)
+_LIMIT_TAIL = 2000  # 앞쪽에는 CLI가 되풀이해 찍은 지시 내용이 섞일 수 있어 끝부분만 본다
+_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+# 한도를 보고하는 CLI 이름(실행 파일 이름).
+LIMIT_CLIS = frozenset({"claude", "agy", "codex", "gemini"})
+
+
+def _limit_reset_at(text: str, now: dt.datetime | None = None) -> str | None:
+    """한도 문구에 적힌 초기화 시각(ISO-8601). 읽을 수 없으면 추측하지 않고 None."""
+    epoch = re.search(r"usage limit reached\|(\d{10})\b", text, re.IGNORECASE)
+    if epoch:
+        return dt.datetime.fromtimestamp(int(epoch[1]), dt.timezone.utc).isoformat()
+    m = re.search(
+        r"\bresets (?:(mon|tue|wed|thu|fri|sat|sun) )?(\d{1,2})(?::(\d{2}))?\s?([ap]m)\b(?:\s*\(([A-Za-z_+\-/]+)\))?",
+        text, re.IGNORECASE,
+    )
+    if not m or not 1 <= int(m[2]) <= 12 or int(m[3] or 0) > 59:
+        return None
+    day, hour, minute, half, zone = m.groups()
+    try:
+        tz = ZoneInfo(zone) if zone else None
+    except (ValueError, KeyError, OSError):
+        return None
+    local = (now or dt.datetime.now(dt.timezone.utc)).astimezone(tz)  # 시간대 표시가 없으면 이 컴퓨터 시간
+    at = local.replace(hour=int(hour) % 12 + (12 if half.lower() == "pm" else 0),
+                       minute=int(minute or 0), second=0, microsecond=0)
+    if day:
+        at += dt.timedelta(days=(_WEEKDAYS.index(day.lower()) - at.weekday()) % 7)
+    if at <= local:
+        at += dt.timedelta(days=7 if day else 1)
+    return at.isoformat()
+
+
+def _limit_message(proc_returncode: int, stdout: str, stderr: str) -> str | None:
+    """CLI 결과가 사용량 한도 때문에 실패한 것이면 그 문구. 성공한 답 속의 같은 말은 세지 않는다."""
+    if proc_returncode != 0:
+        for text in (stdout[-_LIMIT_TAIL:], stderr[-_LIMIT_TAIL:]):
+            if LIMIT_RE.search(text):
+                return text
+        return None
+    # 일부 버전은 한도 안내를 정상 종료로 낸다: JSON의 is_error이거나, 출력 전체가 그 안내 한 줄이다.
+    text = stdout.strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        result = str(data.get("result") or "")
+        return result if data.get("is_error") is True and LIMIT_RE.search(result) else None
+    return text if len(text) < 200 and "\n" not in text and LIMIT_RE.match(text) else None
+
+
+def _cli_name(cmd: Any) -> str:
+    first = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else cmd
+    return os.path.basename(str(first or "")).lower()
+
+
 class Job:
     def __init__(self, is_cancelled: Callable[[], bool]) -> None:
         self._is_cancelled = is_cancelled
         self._cancelled = threading.Event()
         self._closed = threading.Event()
         self._started: float | None = None
+        # 이 답변에서 CLI별로 마지막에 본 한도 상태 {cli: {"status": "quota_exceeded"|"ok", "reset_at": str | None}}.
+        self.limits: dict[str, dict[str, str | None]] = {}
 
     def watch(self) -> None:
         """릴레이 응답이 늦어도 실행과 시간 제한이 밀리지 않게 별도 스레드에서 확인한다."""
@@ -192,4 +263,17 @@ def run(cmd: Any, *, timeout: float, input: str | None = None, **popen_args: Any
         for stream in (out, err):
             stream.seek(0)
             texts.append(stream.read().decode("utf-8", "replace"))
+    if current:
+        _note_limit(current, cmd, proc.returncode, texts[0], texts[1])
     return subprocess.CompletedProcess(cmd, proc.returncode, *texts)
+
+
+def _note_limit(current: Job, cmd: Any, returncode: int, stdout: str, stderr: str) -> None:
+    name = _cli_name(cmd)
+    if name not in LIMIT_CLIS:
+        return
+    msg = _limit_message(returncode, stdout, stderr)
+    if msg:
+        current.limits[name] = {"status": "quota_exceeded", "reset_at": _limit_reset_at(msg)}
+    elif returncode == 0:
+        current.limits[name] = {"status": "ok", "reset_at": None}

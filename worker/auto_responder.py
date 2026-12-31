@@ -7,6 +7,7 @@ and prints a concise, warm, evidence-grounded Korean reply to stdout, or
 
 The item's `source` says which assistant answers. 클로드 only answers through Claude and
 제미나이 only through Gemini (API, then CLI), so neither name is ever used by another model.
+뮤즈 is a role, not a model: a light Claude call answers first, then the other CLIs.
 
 Backend fallback order for 안티그래비티 (override via AI_OFFICE_RESPONDER_ORDER):
   1. agy    (Antigravity CLI: agy --output-format text -p <prompt>)
@@ -85,6 +86,7 @@ PERSONAS = {
     "bird": "버드(추가 비서). 맡은 일은 트렌드·뉴스 요약과 대안 탐색",
 }
 EXTRA_AGENT_IDS = ("gpt", "pickle", "rok", "click", "butjjang", "bird")
+MUSE_CLAUDE_MODEL = os.environ.get("AI_OFFICE_MUSE_CLAUDE_MODEL", "sonnet")
 GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.environ.get("AI_OFFICE_GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon")
@@ -167,6 +169,16 @@ def system_prompt(
         )
     elif not _is_primary_room(room):
         rules = rules.replace("lee님", "사용자님").replace("대표님의 직접 [작업]", "사용자의 직접 [작업]").replace("대표님 직접 [작업]", "사용자 직접 [작업]")
+    if source == "muse":
+        # 뮤즈 has web search only (_call_claude_light), so it must not promise or suggest connected apps.
+        active_skills = [
+            s for s in (active_skills if isinstance(active_skills, list) else [])
+            if not (isinstance(s, dict) and s.get("kind") == "mcp")
+        ]
+        rules += (
+            "\n[뮤즈 전용 규칙] 네가 쓸 수 있는 도구는 웹검색과 이 방의 첨부파일 읽기뿐이다. 캘린더·메일·드라이브 같은 연결된 앱이나 "
+            "프로젝트 코드가 필요한 요청은 앱을 연결하라고 안내하지 말고 @클로드 에게 넘겨라."
+        )
     skills_block = _format_active_skills(active_skills)
     return f"너는 AI 비서실에 참여 중인 비서 '{PERSONAS[source]}'이다.\n{rules}{skills_block}"
 
@@ -451,6 +463,26 @@ def _is_simple_chat(item: dict[str, Any]) -> bool:
     return True
 
 
+# Only messages with nothing left once these are removed get a low effort. A list of "hard" words would always
+# miss some short but serious question ("이직해도 괜찮아?"), and the default effort costs only seconds.
+_SMALL_TALK_RE = re.compile(
+    r"(?:안녕(?:하세요|히\s*(?:주무세요|계세요))?|하이|헬로|좋은\s*(?:아침|저녁|밤|하루)|굿\s*(?:모닝|나잇)|잘\s*자|반가워요?"
+    r"|고마워요?|고맙습니다|감사(?:해요|합니다)?|땡큐|수고(?:했어요?|하셨어요|하셨습니다|해요?)?|최고야?|멋지다"
+    r"|(?:오늘|내일)?\s*(?:아침|점심|저녁|간식|야식)\s*(?:메뉴)?\s*(?:하나만|좀)?\s*(?:추천(?:해\s*(?:줘|주세요))?|뭐\s*먹을까)"
+    r"|뮤즈야?|비서들?|다들|모두|정말|진짜|너무|오늘도?|요|[ㅎㅋ\s!?.~,^♡❤️😊🙏👍])",
+    re.IGNORECASE,
+)
+
+
+def _needs_reasoning(item: dict[str, Any]) -> bool:
+    """True unless the message is plainly small talk. Used where a low effort would hurt the answer."""
+    if not _is_simple_chat(item):
+        return True
+    texts = item.get("answer_to") or [item.get("message") or ""]
+    words = _MENTION_STRIP_RE.sub("", " ".join(str(t) for t in texts))
+    return bool(_SMALL_TALK_RE.sub("", re.sub(r"^\s*대표님(?: 지시)?:", "", words)))
+
+
 def _counted(backend: str):
     """Count one answer for the model menu's usage. CLI text output carries no token numbers."""
     def wrap(fn):
@@ -528,6 +560,44 @@ def _call_claude(full_prompt: str, timeout: int = 120, *, fast: bool = False, ex
             "--output-format",
             "text",
             *dir_args,
+            *claude_perms.chat_permission_args(),
+        ],
+        timeout,
+        stdin_text=claude_perms.safe_prompt(full_prompt),
+    )
+
+
+@_counted("claude")
+def _call_claude_light(
+    full_prompt: str, timeout: int = 75, *, reasoning: bool = True, extra_dirs: list[Path] | None = None
+) -> str | None:
+    """Claude for 뮤즈: web search only, without the skills, plugins, MCP servers and settings of @클로드.
+
+    Those make up most of the tokens and the wait of a short reply. The model is named because
+    `--setting-sources ""` also drops the one chosen in the user's settings. The timeout leaves
+    the next CLI enough of the reply's shared time budget.
+    """
+    bin_path = _find_binary("claude")
+    if not bin_path:
+        return None
+    dirs = extra_dirs or []
+    return _run_cli(
+        [
+            bin_path,
+            "-p",
+            "--output-format",
+            "text",
+            "--model",
+            MUSE_CLAUDE_MODEL,
+            *([] if reasoning else ["--effort", "low"]),
+            "--tools",
+            "WebSearch,Read" if dirs else "WebSearch",  # Read only for this room's attachments
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            *(a for d in dirs for a in ("--add-dir", str(d))),
             *claude_perms.chat_permission_args(),
         ],
         timeout,
@@ -910,7 +980,7 @@ def _prefer_api() -> bool:
     return os.environ.get("AI_OFFICE_PREFER_API", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def order_for(source: str) -> list[str]:
+def order_for(source: str, room: Any = "lee") -> list[str]:
     if source == "muse":
         pref = os.environ.get("AI_OFFICE_MUSE_BACKEND", "").strip().lower()
         if pref:
@@ -920,6 +990,11 @@ def order_for(source: str) -> list[str]:
                 return ["gemini_api", "openai_api", "gemini", "agy", "claude"]
             if _openai_key():
                 return ["openai_api", "gemini", "agy", "claude"]
+        # 뮤즈 is called most often, so the quickest CLI comes first (see _call_claude_light).
+        if _is_primary_room(room):
+            return ["claude", "gemini", "agy", "gemini_api", "openai_api"]
+        # The Claude CLI puts the account's e-mail address in every prompt and has no switch for it,
+        # so for invited people it stays a fallback.
         return ["gemini", "agy", "claude", "gemini_api", "openai_api"]
     if source == "claude":
         return ["claude"]
@@ -1031,8 +1106,10 @@ def _call_claude_for_item(item: dict[str, Any], system: str, user_prompt: str, f
     bin_path = _find_binary("claude")
     if not bin_path:
         return None
-    fast = _is_simple_chat(item)
     att_dirs = _item_session_attachment_dirs(item)
+    if str(item.get("source") or "").strip().lower() == "muse":
+        return _call_claude_light(full_prompt, reasoning=_needs_reasoning(item), extra_dirs=att_dirs)
+    fast = _is_simple_chat(item)
     if not _is_primary_room(item.get("room")):
         return _call_claude_plain(full_prompt, fast=fast, extra_dirs=att_dirs) if _call_claude_plain is _DEFAULT_CALL_CLAUDE_PLAIN else _call_claude_plain(full_prompt)
     bridge = _load_claude_bridge()
@@ -1149,7 +1226,7 @@ def generate_reply_with_files(
     )
     user_prompt = build_user_prompt(item)
     full_prompt = f"{system}\n\n{user_prompt}"
-    backends = order or order_for(source)
+    backends = order or order_for(source, item.get("room"))
 
     dispatch = {
         "agy": lambda: _call_agy_for_item(item, system, user_prompt, full_prompt),
