@@ -1097,15 +1097,44 @@ def post_agent_usage(relay_url: str, api_key: str, payload: dict[str, Any]) -> d
     return _request_json("POST", f"{relay_url}/api/chat/agent-usage", api_key, payload)
 
 
-def start_usage_reporter(relay_url: str, api_key: str, sources: list[str], interval: int = USAGE_REPORT_SEC) -> threading.Thread | None:
-    """Send this machine's model usage to the relay every few minutes, for the model menu. 0 turns it off."""
-    if interval <= 0:
-        return None
+def usage_report_once(relay_url: str, api_key: str, sources: list[str]) -> str:
+    """Send usage once and return a one-line summary (no numbers, no keys) for the log."""
     import usage_meter  # local import keeps the poller CLI usable without it
 
+    results: list[str] = []
+
+    def post(payload: dict[str, Any]) -> None:
+        try:
+            post_agent_usage(relay_url, api_key, payload)
+            results.append(f"{payload['source']} ok")
+        except Exception as exc:  # noqa: BLE001 - logged, never breaks replies
+            results.append(f"{payload['source']} 실패({type(exc).__name__}: {str(exc)[:80]})")
+            raise
+
+    usage_meter.report(post, sources)
+    if not results:
+        return f"사용량 보고: 아직 기록 없음 ({usage_meter.usage_file()})"
+    return "사용량 보고: " + ", ".join(results)
+
+
+def start_usage_reporter(relay_url: str, api_key: str, sources: list[str], interval: int = USAGE_REPORT_SEC) -> threading.Thread | None:
+    """Send this machine's model usage to the relay every few minutes, for the model menu. 0 turns it off.
+
+    Logs a line only when the result changes, so the journal shows whether reports reach the relay.
+    """
+    if interval <= 0:
+        return None
+
     def loop() -> None:
+        last = ""
         while True:
-            usage_meter.report(lambda payload: post_agent_usage(relay_url, api_key, payload), sources)
+            try:
+                line = usage_report_once(relay_url, api_key, sources)
+            except Exception as exc:  # noqa: BLE001
+                line = f"사용량 보고 오류: {type(exc).__name__}"
+            if line != last:
+                print(f"[ai-office] {line}", flush=True)
+                last = line
             time.sleep(max(60, interval))
 
     thread = threading.Thread(target=loop, name="ai-office-usage", daemon=True)

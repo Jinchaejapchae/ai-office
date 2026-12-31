@@ -1166,3 +1166,20 @@ def test_usage_reporter_off_and_posts_to_agent_usage(monkeypatch):
     monkeypatch.setattr(poller, "_request_json", lambda *a, **_k: calls.append(a) or {"ok": True})
     poller.post_agent_usage("https://r", "k", {"source": "claude"})
     assert calls == [("POST", "https://r/api/chat/agent-usage", "k", {"source": "claude"})]
+
+
+def test_usage_report_once_summarizes_results(monkeypatch, tmp_path):
+    import usage_meter
+    monkeypatch.setenv("AI_OFFICE_USAGE_FILE", str(tmp_path / "usage.json"))
+    assert poller.usage_report_once("https://r", "k", ["claude"]).startswith("사용량 보고: 아직 기록 없음")
+    usage_meter.record("claude")
+    usage_meter.record("agy")
+
+    def fake(_m, url, _k, payload=None, **_kw):
+        if payload["source"] == "antigravity":
+            raise RuntimeError("HTTP 403")
+        return {"ok": True}
+
+    monkeypatch.setattr(poller, "_request_json", fake)
+    line = poller.usage_report_once("https://r", "k", ["claude", "antigravity"])
+    assert "claude ok" in line and "antigravity 실패(RuntimeError: HTTP 403)" in line
