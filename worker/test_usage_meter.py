@@ -90,3 +90,16 @@ def test_gemini_tokens_reads_usage_metadata():
     data = {"usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 30, "thoughtsTokenCount": 5}}
     assert um.gemini_tokens(data) == (12, 35)
     assert um.gemini_tokens({}) == (0, 0)
+
+
+def test_unified_windows_from_real_cli_output():
+    line = (
+        '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798720200,'
+        '"rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,'
+        '"unifiedWindows":{"five_hour":{"utilization":0.02,"resetsAt":1798720200,"status":"allowed"},'
+        '"seven_day":{"utilization":0.01,"resetsAt":1799262000,"status":"allowed"}},"usageScopes":{"others":{}}}}'
+    )
+    by = {lim["window"]: lim for lim in um.claude_rate_limits([line])}
+    assert by["five_hour"]["used_percent"] == 2.0
+    assert by["seven_day"]["used_percent"] == 1.0
+    assert by["seven_day"]["resets_at"].startswith("2027-01-0")
