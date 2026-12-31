@@ -183,3 +183,18 @@ def test_codex_session_limits_reads_and_deletes_only_this_run(tmp_path):
     limits = um.codex_session_limits(_time.time() - 1, home=tmp_path / "home")
     assert limits == [{"window": "monthly", "used_percent": 7.0, "resets_at": "2027-01-13T02:10:03+00:00"}]
     assert not ours.exists() and other.exists() and live.exists()
+
+
+def test_muse_row_shows_the_limits_of_the_model_it_answered_with(tmp_path, monkeypatch):
+    path = tmp_path / "usage.json"
+    monkeypatch.delenv("AI_OFFICE_MUSE_BACKEND", raising=False)
+    lim = [{"window": "five_hour", "used_percent": 3.0, "resets_at": None}]
+    um.record("claude", limits=lim, path=path)
+    um.note_limits("agy", [{"window": "seven_day", "used_percent": 86.0, "resets_at": None}], path=path)
+    sent = []
+    um.report(sent.append, ["muse"], path=path)  # no muse answer yet: default path is Claude
+    assert sent[0]["via"] == "claude" and sent[0]["limits"] == lim and sent[0]["today"]["calls"] == 0
+    um.record("muse", via="agy", path=path)
+    muse = um.snapshot(path=path)["muse"]
+    assert muse["via"] == "antigravity" and muse["limits"][0]["used_percent"] == 86.0
+    assert muse["today"]["calls"] == 1

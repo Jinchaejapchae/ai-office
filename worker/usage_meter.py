@@ -225,10 +225,11 @@ def record(
     input_tokens: int = 0,
     output_tokens: int = 0,
     limits: list[dict[str, Any]] | None = None,
+    via: str | None = None,
     path: Path | None = None,
     now: _dt.datetime | None = None,
 ) -> None:
-    """답 한 번을 기록한다. 실패해도 답을 막지 않는다."""
+    """답 한 번을 기록한다. 실패해도 답을 막지 않는다. via는 뮤즈가 실제로 쓴 모델(auto_responder 백엔드 이름)."""
     if backend not in BACKEND_SOURCE or os.environ.get("AI_OFFICE_USAGE_METER", "1").strip() == "0":
         return
     path = path or usage_file()
@@ -246,6 +247,8 @@ def record(
             if limits:
                 entry["limits"] = [lim for lim in limits if isinstance(lim, dict)][:MAX_LIMITS]
                 entry["limits_at"] = now.astimezone(_dt.timezone.utc).isoformat()
+            if via:
+                entry["via"] = str(via)[:20]
             data[backend] = entry
             _save(path, data)
     except OSError:
@@ -456,7 +459,33 @@ def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> di
             "limits": limits[:MAX_LIMITS],
             "limits_at": entry.get("limits_at") if limits else None,
         }
+        if source == "muse":
+            out[source]["via"] = entry.get("via")
+    _fill_muse(out)
     return out
+
+
+# 뮤즈가 답한 백엔드 이름 → 그 모델의 사용량 줄(source)
+MUSE_VIA_SOURCE = {"claude": "claude", "gemini": "gemini", "gemini_api": "gemini", "agy": "antigravity",
+                   "codex": "gpt", "openai_api": "gpt"}
+
+
+def _muse_default_via() -> str:
+    pref = os.environ.get("AI_OFFICE_MUSE_BACKEND", "").split(",")[0].strip().lower()
+    return pref or "claude"  # 기본 순서에서 뮤즈는 가벼운 Claude로 먼저 답한다
+
+
+def _fill_muse(out: dict[str, dict[str, Any]]) -> None:
+    """뮤즈는 따로 한도가 없어서, 실제로 답한 모델의 한도를 뮤즈 줄에 같이 싣는다(via에 그 모델 이름)."""
+    muse = out.get("muse")
+    if muse is None:
+        return
+    via = MUSE_VIA_SOURCE.get(str(muse.get("via") or _muse_default_via()))
+    muse["via"] = via
+    if via and not muse.get("limits"):
+        borrowed = out.get(via) or {}
+        muse["limits"] = list(borrowed.get("limits") or [])
+        muse["limits_at"] = borrowed.get("limits_at")
 
 
 def report(post_fn, sources: Iterable[str] | None = None, *, path: Path | None = None) -> int:
@@ -467,6 +496,9 @@ def report(post_fn, sources: Iterable[str] | None = None, *, path: Path | None =
     # Models that have not answered yet still get a row (today 0) from the moment the app opens.
     for source in sorted((wanted or set()) & set(BACKEND_SOURCE.values())):
         snap.setdefault(source, {"today": _empty_counts(), "this_month": _empty_counts(), "limits": [], "limits_at": None})
+    if "muse" in snap and "via" not in snap["muse"]:
+        snap["muse"]["via"] = None
+        _fill_muse(snap)
     for source, usage in snap.items():
         if wanted is not None and source not in wanted:
             continue
