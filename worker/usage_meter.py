@@ -110,6 +110,19 @@ def claude_rate_limits(lines: Iterable[str]) -> list[dict[str, Any]]:
         info = event.get("rate_limit_info") or {}
         if not isinstance(info, dict):
             continue
+        # Newer CLIs put each window's use under unifiedWindows; the top level only names the binding one.
+        windows = info.get("unifiedWindows") or info.get("unified_windows")
+        if isinstance(windows, dict) and windows:
+            for name, win in windows.items():
+                if not isinstance(win, dict):
+                    continue
+                used = win.get("utilization")
+                if used is None and str(win.get("status") or "") == "rejected":
+                    used = 100
+                limit = normalize_limit(name, used, win.get("resetsAt") or win.get("resets_at"))
+                if limit:
+                    found[limit["window"]] = limit
+            continue
         window = info.get("rateLimitType") or info.get("rate_limit_type") or info.get("type")
         used = info.get("utilization")
         if used is None and str(info.get("status") or "") == "rejected":
