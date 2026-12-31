@@ -32,7 +32,8 @@ def usage_file() -> Path:
     return Path(config) / "usage.json"
 
 
-BACKEND_SOURCE = {"claude": "claude", "agy": "antigravity", "codex": "gpt", "gemini_api": "gemini"}
+# gemini_api counts the Gemini CLI too: both show as one Gemini row. muse counts 뮤즈's own answers.
+BACKEND_SOURCE = {"claude": "claude", "agy": "antigravity", "codex": "gpt", "gemini_api": "gemini", "muse": "muse"}
 WINDOW_NAMES = {"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "primary", "secondary", "daily", "monthly"}
 MAX_LIMITS = 4
 
@@ -250,6 +251,30 @@ def record(
         return
 
 
+def note_limits(
+    backend: str,
+    limits: list[dict[str, Any]],
+    *,
+    path: Path | None = None,
+    now: _dt.datetime | None = None,
+) -> None:
+    """Store limits without counting an answer (a refused call, e.g. a spend cap). [] clears them."""
+    if backend not in BACKEND_SOURCE or os.environ.get("AI_OFFICE_USAGE_METER", "1").strip() == "0":
+        return
+    path = path or usage_file()
+    now = now or _now()
+    try:
+        with _locked_file(path):
+            data = _load(path)
+            entry = _rolled(dict(data.get(backend) or {}), now)
+            entry["limits"] = [lim for lim in limits if isinstance(lim, dict)][:MAX_LIMITS]
+            entry["limits_at"] = now.astimezone(_dt.timezone.utc).isoformat()
+            data[backend] = entry
+            _save(path, data)
+    except OSError:
+        return
+
+
 def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> dict[str, dict[str, Any]]:
     """비서 이름별 보고용 사용량. 지난 한도(초기화 시각이 지난 것)는 뺀다."""
     path = path or usage_file()
@@ -262,15 +287,18 @@ def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> di
         entry = _rolled(dict(raw), now)
         limits = []
         for lim in entry.get("limits") or []:
-            reset = lim.get("resets_at") if isinstance(lim, dict) else None
+            if not isinstance(lim, dict):
+                continue
+            reset = lim.get("resets_at")
             if reset:
                 try:
-                    if _dt.datetime.fromisoformat(reset) <= now:
-                        continue
+                    passed = _dt.datetime.fromisoformat(reset) <= now
                 except ValueError:
                     continue
-            if isinstance(lim, dict):
-                limits.append(lim)
+                if passed:
+                    # The window started over and nothing has used it since: show it empty until the next answer.
+                    lim = {**lim, "used_percent": 0.0, "resets_at": None}
+            limits.append(lim)
         out[source] = {
             "today": entry.get("today") or _empty_counts(),
             "this_month": entry.get("this_month") or _empty_counts(),
@@ -284,7 +312,11 @@ def report(post_fn, sources: Iterable[str] | None = None, *, path: Path | None =
     """post_fn(payload)로 비서마다 보낸다. 보낸 개수를 돌려준다. 오류는 삼킨다."""
     wanted = set(sources) if sources else None
     sent = 0
-    for source, usage in snapshot(path=path).items():
+    snap = snapshot(path=path)
+    # Models that have not answered yet still get a row (today 0) from the moment the app opens.
+    for source in sorted((wanted or set()) & set(BACKEND_SOURCE.values())):
+        snap.setdefault(source, {"today": _empty_counts(), "this_month": _empty_counts(), "limits": [], "limits_at": None})
+    for source, usage in snap.items():
         if wanted is not None and source not in wanted:
             continue
         try:

@@ -605,6 +605,7 @@ def _call_claude_light(
     )
 
 
+@_counted("gemini_api")
 def _call_gemini(full_prompt: str, timeout: int = 120) -> str | None:
     bin_path = _find_binary("gemini")
     if not bin_path:
@@ -648,6 +649,22 @@ def _gemini_key() -> str | None:
     except subprocess.TimeoutExpired:  # Nobody answered the keychain dialog.
         return None
     return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
+_GEMINI_SPEND_CAPPED: set[str] = set()
+
+
+def _note_gemini_spend_cap(exc: urllib.error.HTTPError) -> None:
+    """A project's monthly spend cap shows as a full monthly limit in the model menu (reset time not given)."""
+    if exc.code != 429:
+        return
+    try:
+        body = exc.read().decode("utf-8", "replace").lower()
+    except Exception:  # noqa: BLE001
+        return
+    if "spend cap" in body or "spending cap" in body or "spend_cap" in body:
+        usage_meter.note_limits("gemini_api", [{"window": "monthly", "used_percent": 100.0, "resets_at": None}])
+        _GEMINI_SPEND_CAPPED.add("gemini_api")
 
 
 def _call_gemini_api(
@@ -698,6 +715,9 @@ def _call_gemini_api(
                 data = _http_json(endpoint, payload=base_payload, timeout=timeout, headers={"x-goog-api-key": key})
             inp, out_tokens = usage_meter.gemini_tokens(data)
             usage_meter.record("gemini_api", input_tokens=inp, output_tokens=out_tokens)
+            if _GEMINI_SPEND_CAPPED:
+                usage_meter.note_limits("gemini_api", [])
+                _GEMINI_SPEND_CAPPED.clear()
             candidates = data.get("candidates") or [{}]
             parts = (candidates[0].get("content") or {}).get("parts") or []
             reply = _clean_reply("".join(str(p.get("text") or "") for p in parts if not p.get("thought")))
@@ -705,6 +725,7 @@ def _call_gemini_api(
                 return reply
         except urllib.error.HTTPError as exc:
             last_err = exc
+            _note_gemini_spend_cap(exc)
             if idx + 1 < len(models) and exc.code in (404, 429, 500, 503):
                 continue
             raise
