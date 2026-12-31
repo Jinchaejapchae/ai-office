@@ -1265,3 +1265,18 @@ def test_needs_reasoning(message, expected):
     assert responder._needs_reasoning({"answer_to": [message]}) is expected
 
 
+
+
+def test_report_limit_status_posts_only_changes(monkeypatch):
+    sent = []
+    monkeypatch.setattr(poller, "_request_json", lambda m, url, k, payload=None, **kw: sent.append((url, payload)) or {})
+    poller._LAST_LIMIT_STATUS.clear()
+    limits = {"claude": {"status": "quota_exceeded", "reset_at": "2027-01-01T00:00:00+00:00"}, "unknown": {"status": "ok"}}
+    poller.report_limit_status("https://r", "k", limits)
+    poller.report_limit_status("https://r", "k", limits)
+    poller.report_limit_status("https://r", "k", {"claude": {"status": "ok", "reset_at": None}})
+    assert [p for _u, p in sent] == [
+        {"source": "claude", "status": "quota_exceeded", "reset_at": "2027-01-01T00:00:00+00:00"},
+        {"source": "claude", "status": "ok"},
+    ]
+    assert sent[0][0] == "https://r/api/chat/agent-status"

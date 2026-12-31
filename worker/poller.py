@@ -885,8 +885,11 @@ def process_once(
                 "session_attachments_dir": str(sess_att_dir) if sess_att_dir else "",
                 "local_attachments": local_atts,
             }
-            with cli_run.job(lambda: not still_pending(item)):
-                out, out_files = run_handler_with_files(handler_cmd, request)
+            with cli_run.job(lambda: not still_pending(item)) as run_job:
+                try:
+                    out, out_files = run_handler_with_files(handler_cmd, request)
+                finally:
+                    report_limit_status(relay_url, api_key, run_job.limits)
             if out and not out_files:
                 entry = {"said": said, "reply": out}
                 drafts[str(item["id"])] = entry
@@ -1090,6 +1093,38 @@ def start_sse_listener(
     thread = threading.Thread(target=_run, name="ai-office-sse", daemon=True)
     thread.start()
     return thread
+
+
+# CLI 이름 → 화면의 비서 이름. 한도는 모델 쪽 것이라 어느 비서가 불렀든 그 모델 이름으로 알린다.
+LIMIT_CLI_SOURCE = {"claude": "claude", "agy": "antigravity", "codex": "gpt", "gemini": "gemini"}
+_LAST_LIMIT_STATUS: dict[tuple[str, str], tuple[str, str | None]] = {}
+_LIMIT_STATUS_LOCK = threading.Lock()
+
+
+def report_limit_status(relay_url: str, api_key: str, limits: dict[str, dict[str, Any]]) -> None:
+    """CLI가 한도 소진을 알렸거나 다시 답하기 시작하면 릴레이 비서 상태를 바꾼다. 바뀔 때만 보낸다."""
+    for cli, entry in (limits or {}).items():
+        source = LIMIT_CLI_SOURCE.get(cli)
+        if not source or not isinstance(entry, dict):
+            continue
+        status = str(entry.get("status") or "")
+        reset_at = entry.get("reset_at") or None
+        key = (relay_url, source)
+        with _LIMIT_STATUS_LOCK:
+            previous = _LAST_LIMIT_STATUS.get(key)
+            if previous == (status, reset_at):  # 재시작 뒤 첫 정상은 한 번 보내 예전 한도 소진 표시를 지운다
+                continue
+            _LAST_LIMIT_STATUS[key] = (status, reset_at)
+        payload: dict[str, Any] = {"source": source, "status": status}
+        if reset_at:
+            payload["reset_at"] = reset_at
+        try:
+            _request_json("POST", f"{relay_url}/api/chat/agent-status", api_key, payload)
+            print(f"[ai-office] {source} 한도 상태: {status}" + (f" (초기화 {reset_at})" if reset_at else ""), flush=True)
+        except Exception as exc:  # noqa: BLE001 - must never break replies
+            with _LIMIT_STATUS_LOCK:
+                _LAST_LIMIT_STATUS.pop(key, None)
+            print(f"[ai-office] {source} 한도 상태 보고 실패: {type(exc).__name__}", flush=True)
 
 
 USAGE_REPORT_SEC = int(os.environ.get("AI_OFFICE_USAGE_REPORT_SEC", "300") or 0)

@@ -264,3 +264,30 @@ def test_updater_keeps_the_old_app_when_the_new_one_does_not_stay_open(tmp_path,
         assert not work.exists() and not Path(f"{target}.ota-backup").exists()
     finally:
         subprocess.run(["pkill", "-f", str(tmp_path)], check=False)
+
+
+def test_limit_message_and_reset_time():
+    import datetime as dt
+    msg = "Claude AI usage limit reached|1798700000"
+    assert cli_run._limit_message(1, "", msg) == msg
+    assert cli_run._limit_reset_at(msg).startswith("2026-12-31")
+    now = dt.datetime(2026, 12, 31, 10, 0, tzinfo=dt.timezone.utc)
+    at = cli_run._limit_reset_at("You've hit your limit · resets 3pm (Asia/Seoul)", now)
+    assert at == "2026-12-31T15:00:00+09:00" or at.startswith("2027-01-01T15:00:00+09:00")
+    assert cli_run._limit_message(0, "답변 중 You've hit your limit 이라는 말을 인용", "") is None
+    assert cli_run._limit_message(0, '{"is_error": true, "result": "Claude AI usage limit reached"}', "")
+    assert cli_run._limit_reset_at("no time here") is None
+
+
+def test_run_notes_limit_per_cli(tmp_path):
+    script = tmp_path / "claude"
+    script.write_text("#!/bin/sh\necho \"Claude AI usage limit reached|1798700000\" >&2\nexit 1\n")
+    script.chmod(0o755)
+    ok = tmp_path / "agy"
+    ok.write_text("#!/bin/sh\necho hi\n")
+    ok.chmod(0o755)
+    with cli_run.job(lambda: False) as j:
+        cli_run.run([str(script)], timeout=10)
+        cli_run.run([str(ok)], timeout=10)
+    assert j.limits["claude"]["status"] == "quota_exceeded" and j.limits["claude"]["reset_at"]
+    assert j.limits["agy"] == {"status": "ok", "reset_at": None}
