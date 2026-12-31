@@ -1090,6 +1090,29 @@ def start_sse_listener(
     return thread
 
 
+USAGE_REPORT_SEC = int(os.environ.get("AI_OFFICE_USAGE_REPORT_SEC", "300") or 0)
+
+
+def post_agent_usage(relay_url: str, api_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return _request_json("POST", f"{relay_url}/api/chat/agent-usage", api_key, payload)
+
+
+def start_usage_reporter(relay_url: str, api_key: str, sources: list[str], interval: int = USAGE_REPORT_SEC) -> threading.Thread | None:
+    """Send this machine's model usage to the relay every few minutes, for the model menu. 0 turns it off."""
+    if interval <= 0:
+        return None
+    import usage_meter  # local import keeps the poller CLI usable without it
+
+    def loop() -> None:
+        while True:
+            usage_meter.report(lambda payload: post_agent_usage(relay_url, api_key, payload), sources)
+            time.sleep(max(60, interval))
+
+    thread = threading.Thread(target=loop, name="ai-office-usage", daemon=True)
+    thread.start()
+    return thread
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AI 비서실 실시간 SSE + 3초 병렬 폴러/CLI")
     parser.add_argument("--relay-url", default=DEFAULT_RELAY_URL)
@@ -1158,6 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         start_sse_listener(args.relay_url, api_key, wake_event, sse_connected)
+        start_usage_reporter(args.relay_url, api_key, sources)
         if ((len(worker_specs) > 1) or args.auto_room_keys) and process_sources is _DEFAULT_PROCESS_SOURCES:
             _run_independent_source_loops(
                 args.relay_url, worker_specs, interval, options, wake_event, sse_connected,

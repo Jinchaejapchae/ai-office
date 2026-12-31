@@ -1,0 +1,282 @@
+"""모델별 사용량 기록: 답한 횟수, 토큰, CLI가 알려 준 한도(남은 %·초기화 시각).
+
+CLI와 API 답에 같이 오는 숫자만 모은다. 계정 비밀번호나 로그인 세션은 쓰지 않는다.
+기록은 ~/.config/ai-office/usage.json(chmod 600)에 두고, 폴러가 주기적으로 릴레이
+/api/chat/agent-usage에 보내 모델 메뉴 옆에 보이게 한다.
+
+백엔드(claude, agy, codex, gemini_api)를 기준으로 센다. 같은 CLI를 뮤즈가 써도 한도는
+같이 줄어들기 때문이다. 화면의 비서 이름으로는 BACKEND_SOURCE로 바꾼다.
+"""
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any, Iterable
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+
+
+def usage_file() -> Path:
+    """Read at call time, so a test's temporary HOME is used."""
+    if os.environ.get("AI_OFFICE_USAGE_FILE"):
+        return Path(os.environ["AI_OFFICE_USAGE_FILE"])
+    config = os.environ.get("AI_OFFICE_CONFIG_DIR") or str(Path.home() / ".config" / "ai-office")
+    return Path(config) / "usage.json"
+
+
+BACKEND_SOURCE = {"claude": "claude", "agy": "antigravity", "codex": "gpt", "gemini_api": "gemini"}
+WINDOW_NAMES = {"five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "primary", "secondary", "daily", "monthly"}
+MAX_LIMITS = 4
+
+_LOCK = threading.Lock()
+
+
+def _now() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc).astimezone()
+
+
+def _empty_counts() -> dict[str, int]:
+    return {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+
+
+def _to_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _iso_from_any(value: Any) -> str | None:
+    """unix 초나 ISO 문자열을 UTC ISO로. 모르면 None (추측하지 않는다)."""
+    if value in (None, ""):
+        return None
+    try:
+        if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip().replace(".", "", 1).isdigit()):
+            ts = float(value)
+            if ts > 1e12:  # 밀리초
+                ts /= 1000.0
+            return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).isoformat()
+        parsed = _dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=_dt.timezone.utc)
+        return parsed.astimezone(_dt.timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _percent(value: Any) -> float | None:
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pct != pct:  # NaN
+        return None
+    if 0.0 <= pct <= 1.0:
+        pct *= 100.0
+    return round(min(100.0, max(0.0, pct)), 1)
+
+
+def normalize_limit(window: Any, used_percent: Any, resets_at: Any = None) -> dict[str, Any] | None:
+    name = str(window or "").strip().lower()
+    if name not in WINDOW_NAMES:
+        name = "other"
+    pct = _percent(used_percent)
+    if pct is None:
+        return None
+    return {"window": name, "used_percent": pct, "resets_at": _iso_from_any(resets_at)}
+
+
+def claude_rate_limits(lines: Iterable[str]) -> list[dict[str, Any]]:
+    """`claude -p --output-format stream-json --verbose`의 rate_limit_event에서 한도를 뽑는다."""
+    found: dict[str, dict[str, Any]] = {}
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{") or "rate_limit" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+            continue
+        info = event.get("rate_limit_info") or {}
+        if not isinstance(info, dict):
+            continue
+        window = info.get("rateLimitType") or info.get("rate_limit_type") or info.get("type")
+        used = info.get("utilization")
+        if used is None and str(info.get("status") or "") == "rejected":
+            used = 100
+        limit = normalize_limit(window, used, info.get("resetsAt") or info.get("resets_at"))
+        if limit:
+            found[limit["window"]] = limit
+    return list(found.values())[:MAX_LIMITS]
+
+
+def split_claude_stream(stdout: str) -> tuple[str, list[dict[str, Any]]]:
+    """stream-json 출력을 예전 json 출력(마지막 result 한 줄)과 한도 목록으로 나눈다.
+
+    stream-json이 아니면 그대로 돌려준다.
+    """
+    raw = stdout or ""
+    lines = raw.splitlines()
+    if len(lines) < 2 and '"type":"result"' not in raw.replace(" ", ""):
+        return raw, []
+    result_line = None
+    for line in reversed(lines):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "result":
+            result_line = s
+            break
+    if result_line is None:
+        return raw, []
+    return result_line, claude_rate_limits(lines)
+
+
+def claude_tokens(result_json: str) -> tuple[int, int]:
+    try:
+        usage = json.loads(result_json).get("usage") or {}
+    except (ValueError, AttributeError):
+        return 0, 0
+    if not isinstance(usage, dict):
+        return 0, 0
+    inp = sum(_to_int(usage.get(k)) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return inp, _to_int(usage.get("output_tokens"))
+
+
+def gemini_tokens(data: Any) -> tuple[int, int]:
+    meta = data.get("usageMetadata") if isinstance(data, dict) else None
+    if not isinstance(meta, dict):
+        return 0, 0
+    out = _to_int(meta.get("candidatesTokenCount")) + _to_int(meta.get("thoughtsTokenCount"))
+    return _to_int(meta.get("promptTokenCount")), out
+
+
+@contextlib.contextmanager
+def _locked_file(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with _LOCK, open(lock_path, "a+") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _load(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def _rolled(entry: dict[str, Any], now: _dt.datetime) -> dict[str, Any]:
+    day, month = now.strftime("%Y-%m-%d"), now.strftime("%Y-%m")
+    if entry.get("day") != day:
+        entry["day"], entry["today"] = day, _empty_counts()
+    if entry.get("month") != month:
+        entry["month"], entry["this_month"] = month, _empty_counts()
+    return entry
+
+
+def record(
+    backend: str,
+    *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    limits: list[dict[str, Any]] | None = None,
+    path: Path | None = None,
+    now: _dt.datetime | None = None,
+) -> None:
+    """답 한 번을 기록한다. 실패해도 답을 막지 않는다."""
+    if backend not in BACKEND_SOURCE or os.environ.get("AI_OFFICE_USAGE_METER", "1").strip() == "0":
+        return
+    path = path or usage_file()
+    now = now or _now()
+    try:
+        with _locked_file(path):
+            data = _load(path)
+            entry = _rolled(dict(data.get(backend) or {}), now)
+            for key in ("today", "this_month"):
+                counts = {**_empty_counts(), **(entry.get(key) or {})}
+                counts["calls"] += 1
+                counts["input_tokens"] += _to_int(input_tokens)
+                counts["output_tokens"] += _to_int(output_tokens)
+                entry[key] = counts
+            if limits:
+                entry["limits"] = [lim for lim in limits if isinstance(lim, dict)][:MAX_LIMITS]
+                entry["limits_at"] = now.astimezone(_dt.timezone.utc).isoformat()
+            data[backend] = entry
+            _save(path, data)
+    except OSError:
+        return
+
+
+def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> dict[str, dict[str, Any]]:
+    """비서 이름별 보고용 사용량. 지난 한도(초기화 시각이 지난 것)는 뺀다."""
+    path = path or usage_file()
+    now = now or _now()
+    out: dict[str, dict[str, Any]] = {}
+    for backend, raw in _load(path).items():
+        source = BACKEND_SOURCE.get(backend)
+        if not source or not isinstance(raw, dict):
+            continue
+        entry = _rolled(dict(raw), now)
+        limits = []
+        for lim in entry.get("limits") or []:
+            reset = lim.get("resets_at") if isinstance(lim, dict) else None
+            if reset:
+                try:
+                    if _dt.datetime.fromisoformat(reset) <= now:
+                        continue
+                except ValueError:
+                    continue
+            if isinstance(lim, dict):
+                limits.append(lim)
+        out[source] = {
+            "today": entry.get("today") or _empty_counts(),
+            "this_month": entry.get("this_month") or _empty_counts(),
+            "limits": limits[:MAX_LIMITS],
+            "limits_at": entry.get("limits_at") if limits else None,
+        }
+    return out
+
+
+def report(post_fn, sources: Iterable[str] | None = None, *, path: Path | None = None) -> int:
+    """post_fn(payload)로 비서마다 보낸다. 보낸 개수를 돌려준다. 오류는 삼킨다."""
+    wanted = set(sources) if sources else None
+    sent = 0
+    for source, usage in snapshot(path=path).items():
+        if wanted is not None and source not in wanted:
+            continue
+        try:
+            post_fn({"source": source, **usage})
+            sent += 1
+        except Exception:  # noqa: BLE001 - usage must never break replies
+            continue
+    return sent

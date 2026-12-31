@@ -42,6 +42,7 @@ from typing import Any
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_run  # noqa: E402
+import usage_meter  # noqa: E402
 from claude_perms import SENSITIVE_READ_DENY_RULES, agy_chat_args, chat_permission_args, isolated_attachments, safe_prompt  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -1055,7 +1056,11 @@ def _build_claude_cmd(
     extra_dirs: list[Path] | None = None,
     effort: str | None = None,
 ) -> list[str]:
-    cmd = [bin_path, "-p", "--output-format", "json"]
+    # stream-json carries rate_limit_event (used % and reset time); _exec_claude_once turns it back into the json result.
+    if _claude_stream_json():
+        cmd = [bin_path, "-p", "--output-format", "stream-json", "--verbose"]
+    else:
+        cmd = [bin_path, "-p", "--output-format", "json"]
     if effort:
         cmd.extend(["--effort", effort])
     if resume_id:
@@ -1075,6 +1080,10 @@ def _build_claude_cmd(
     return cmd
 
 
+def _claude_stream_json() -> bool:
+    return os.environ.get("AI_OFFICE_CLAUDE_STREAM_JSON", "1").strip().lower() not in ("0", "false", "no")
+
+
 def _exec_claude_once(
     cmd: list[str],
     prompt: str,
@@ -1083,7 +1092,11 @@ def _exec_claude_once(
 ) -> tuple[int, str, str]:
     workdir.mkdir(parents=True, exist_ok=True)
     proc = cli_run.run(cmd, input=safe_prompt(prompt), timeout=timeout, cwd=str(workdir))
-    return proc.returncode, proc.stdout, proc.stderr
+    stdout, limits = usage_meter.split_claude_stream(proc.stdout or "")
+    if proc.returncode == 0 or limits:
+        inp, out = usage_meter.claude_tokens(stdout)
+        usage_meter.record("claude", input_tokens=inp, output_tokens=out, limits=limits)
+    return proc.returncode, stdout, proc.stderr
 
 
 def _finish_work_reply(
@@ -1579,6 +1592,8 @@ def _build_agy_cmd(
 def _exec_agy_once(cmd: list[str], workdir: Path, timeout: int) -> tuple[int, str, str]:
     workdir.mkdir(parents=True, exist_ok=True)
     proc = cli_run.run(cmd, timeout=timeout, cwd=str(workdir))
+    if proc.returncode == 0:
+        usage_meter.record("agy")  # agy reports no tokens or limits, so only answers are counted
     return proc.returncode, proc.stdout, proc.stderr
 
 

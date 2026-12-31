@@ -573,6 +573,7 @@ def test_loop_uses_3s_fallback_and_suppresses_idle_logs(monkeypatch, capsys):
 
     monkeypatch.setattr(poller, "process_sources", fake_process_sources)
     monkeypatch.setattr(poller, "start_sse_listener", fake_start_sse)
+    monkeypatch.setattr(poller, "start_usage_reporter", lambda *_a, **_k: None)
     monkeypatch.setattr(poller.threading, "Event", FakeEvent)
 
     with pytest.raises(KeyboardInterrupt):
@@ -1157,3 +1158,11 @@ def test_rule10_empirical_and_falsification_included_for_all_assistants():
         assert "1차 출처" in prompt
         assert "반증 조건" in prompt
         assert "확인 불가" in prompt
+
+
+def test_usage_reporter_off_and_posts_to_agent_usage(monkeypatch):
+    assert poller.start_usage_reporter("https://r", "k", ["claude"], interval=0) is None
+    calls = []
+    monkeypatch.setattr(poller, "_request_json", lambda *a, **_k: calls.append(a) or {"ok": True})
+    poller.post_agent_usage("https://r", "k", {"source": "claude"})
+    assert calls == [("POST", "https://r/api/chat/agent-usage", "k", {"source": "claude"})]
