@@ -6092,6 +6092,17 @@ struct ContentView: View {
     @State private var workspaceWidth: CGFloat = 440
     @State private var showModelPopover: Bool = false
     @State private var showCodingPopover: Bool = false
+    @State private var windowWidth: CGFloat = 0
+
+    /// 사이드바가 다 열리고 닫힌 뒤의 대화 칸 폭. 스프링 중간값이 아니라 끝값이라 토글할 때 한 번만 바뀐다.
+    /// 말풍선 폭을 이 값으로 미리 맞춰 두면 사이드바가 움직이는 동안 글자를 다시 줄바꿈하지 않는다.
+    private var targetChatWidth: CGFloat {
+        guard windowWidth > 0 else { return 0 }
+        var w = windowWidth
+        if store.showSessions { w -= sessionsWidth + 6 }
+        if store.showWorkspace { w -= workspaceWidth + 6 }
+        return max(380, w)
+    }
 
     var body: some View {
         ZStack {
@@ -6108,6 +6119,7 @@ struct ContentView: View {
                     .zIndex(1)
                 }
                 chatPane
+                    .environment(\.feedTargetWidth, targetChatWidth)
                     .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
                     .layoutPriority(1)
                 if store.showWorkspace {
@@ -6123,6 +6135,13 @@ struct ContentView: View {
                 }
             }
             .clipped()
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { windowWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, w in windowWidth = w }
+                }
+            )
             .animation(OfficeMotion.sidebar, value: store.showSessions)
             .animation(OfficeMotion.sidebar, value: store.showWorkspace)
 

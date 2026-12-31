@@ -666,10 +666,19 @@ private struct FeedContentWidthKey: EnvironmentKey {
     static let defaultValue: CGFloat = 0
 }
 
+/// 사이드바 움직임이 끝난 뒤의 대화 칸 폭(ContentView가 계산). 0이면 모름.
+private struct FeedTargetWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
 extension EnvironmentValues {
     var feedContentWidth: CGFloat {
         get { self[FeedContentWidthKey.self] }
         set { self[FeedContentWidthKey.self] = newValue }
+    }
+    var feedTargetWidth: CGFloat {
+        get { self[FeedTargetWidthKey.self] }
+        set { self[FeedTargetWidthKey.self] = newValue }
     }
 }
 
@@ -756,8 +765,9 @@ struct FeedScrollSectionView: View {
     @State private var hasHydratedFeed: Bool = false
     @State private var knownRowIDs: Set<String> = []
     @State private var freshAnimatedIDs: Set<String> = []
-    /// 말풍선 폭 계산에 쓰는 대화 폭. 사이드바가 열리고 닫히는 동안에는 그대로 두고,
-    /// 움직임이 멈춘 뒤 한 번만(애니메이션 없이) 새 폭으로 바꾼다.
+    @Environment(\.feedTargetWidth) private var feedTargetWidth
+    /// 말풍선 폭 계산에 쓰는 대화 폭. 좁아질 땐 바로, 넓어질 땐 사이드바 움직임이 멈춘 뒤
+    /// 한 번만(애니메이션 없이) 새 폭으로 바꾼다.
     @State private var settledFeedWidth: CGFloat = 0
     @State private var feedWidthSettleTask: Task<Void, Never>?
     @State private var visibleWindowCount: Int = 60
@@ -868,7 +878,9 @@ struct FeedScrollSectionView: View {
 
                 GeometryReader { outerGeo in
                     let viewportHeight = outerGeo.size.height
-                    let measuredFeedWidth = max(0, ((outerGeo.size.width - 32) / 8).rounded(.down) * 8)
+                    // 사이드바 스프링 중간값 대신 끝값(feedTargetWidth)을 쓴다. 없으면 지금 잰 폭.
+                    let rawFeedWidth = feedTargetWidth > 0 ? feedTargetWidth : outerGeo.size.width
+                    let measuredFeedWidth = max(0, ((rawFeedWidth - 32) / 8).rounded(.down) * 8)
                     ScrollViewReader { proxy in
                         ZStack(alignment: .bottomTrailing) {
                             ScrollView {
@@ -974,6 +986,15 @@ struct FeedScrollSectionView: View {
                                     settledFeedWidth = newWidth
                                     return
                                 }
+                                var noAnim = Transaction()
+                                noAnim.disablesAnimations = true
+                                if newWidth < settledFeedWidth {
+                                    // 사이드바를 열 때(대화가 좁아질 때)는 움직이기 전에 바로 좁힌다.
+                                    // 넓은 폭을 그대로 두면 줄어드는 칸에 밀려 매 프레임 줄바꿈이 다시 일어나 느려진다.
+                                    withTransaction(noAnim) { settledFeedWidth = newWidth }
+                                    return
+                                }
+                                // 닫을 때(넓어질 때)는 움직임이 끝난 뒤에 넓힌다.
                                 feedWidthSettleTask = Task { @MainActor in
                                     // 사이드바 스프링(약 0.3초)과 창 크기 끌기가 끝날 때까지 기다린다.
                                     try? await Task.sleep(nanoseconds: 380_000_000)
