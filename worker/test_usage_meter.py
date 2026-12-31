@@ -118,3 +118,32 @@ def test_note_limits_stores_without_counting_and_clears(tmp_path):
     assert um.snapshot(path=path)["gemini"]["limits"] == []
     um.record("muse", path=path)
     assert um.snapshot(path=path)["muse"]["today"]["calls"] == 1
+
+
+AGY_USAGE = """Quota:
+Gemini Models          Weekly Limit Remaining     14%   2027-01-03 23:43 UTC
+Gemini Models          Five Hour Limit Remaining  100%  2026-12-31 13:56 UTC
+Claude and GPT models  Weekly Limit Remaining     100%
+Claude and GPT models  Five Hour Limit Remaining  100%
+"""
+
+
+def test_agy_quota_limits_reads_the_model_group():
+    gem = um.agy_quota_limits(AGY_USAGE, "gemini-4-neon")
+    assert gem == [
+        {"window": "seven_day", "used_percent": 86.0, "resets_at": "2027-01-03T23:43:00+00:00"},
+        {"window": "five_hour", "used_percent": 0.0, "resets_at": "2026-12-31T13:56:00+00:00"},
+    ]
+    other = um.agy_quota_limits(AGY_USAGE, "claude-sonnet")
+    assert [lim["resets_at"] for lim in other] == [None, None]
+    assert um.agy_quota_limits("no quota here") == []
+
+
+def test_refresh_agy_limits_stores_limits(monkeypatch, tmp_path):
+    import subprocess
+    import shutil
+    path = tmp_path / "usage.json"
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/agy")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, AGY_USAGE, ""))
+    assert um.refresh_agy_limits("gemini-4-neon", path=path)
+    assert um.snapshot(path=path)["antigravity"]["limits"][0]["used_percent"] == 86.0

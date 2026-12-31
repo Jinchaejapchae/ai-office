@@ -13,6 +13,7 @@ import contextlib
 import datetime as _dt
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterable
@@ -273,6 +274,57 @@ def note_limits(
             _save(path, data)
     except OSError:
         return
+
+
+_AGY_QUOTA_RE = re.compile(
+    r"^\s*(?P<group>.+?)\s{2,}(?P<window>Weekly|Five Hour) Limit Remaining\s+(?P<left>\d{1,3})%"
+    r"(?:\s+(?P<reset>\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?: UTC)?)?",
+    re.IGNORECASE | re.MULTILINE,
+)
+_AGY_WINDOW = {"weekly": "seven_day", "five hour": "five_hour"}
+
+
+def agy_quota_limits(text: str, model: str = "") -> list[dict[str, Any]]:
+    """`agy usage` 출력에서 지금 쓰는 모델 묶음(Gemini 또는 Claude·GPT)의 한도만 읽는다."""
+    want_other = any(k in (model or "").lower() for k in ("claude", "gpt"))
+    limits = []
+    for m in _AGY_QUOTA_RE.finditer(text or ""):
+        group = m["group"].lower()
+        if ("gemini" in group) == want_other:
+            continue
+        reset = None
+        if m["reset"]:
+            try:
+                reset = _dt.datetime.strptime(m["reset"], "%Y-%m-%d %H:%M").replace(tzinfo=_dt.timezone.utc).isoformat()
+            except ValueError:
+                reset = None
+        left = min(100, int(m["left"]))
+        limits.append({"window": _AGY_WINDOW[m["window"].lower()], "used_percent": float(100 - left), "resets_at": reset})
+    return limits[:MAX_LIMITS]
+
+
+def refresh_agy_limits(model: str = "", *, path: Path | None = None, timeout: int = 20) -> bool:
+    """모델을 부르지 않고 `agy usage`로 Antigravity 남은 한도를 읽어 둔다. 읽었으면 True."""
+    if os.environ.get("AI_OFFICE_AGY_USAGE", "1").strip() == "0":
+        return False
+    import shutil
+    import subprocess
+
+    binary = shutil.which("agy") or next(
+        (str(p) for p in (Path.home() / ".local/bin/agy", Path("/usr/local/bin/agy")) if p.exists()), None
+    )
+    if not binary:
+        return False
+    try:
+        proc = subprocess.run([binary, "usage"], capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    limits = agy_quota_limits(proc.stdout, model)
+    if not limits:
+        return False
+    note_limits("agy", limits, path=path)
+    return True
 
 
 def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> dict[str, dict[str, Any]]:

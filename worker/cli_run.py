@@ -47,7 +47,8 @@ LIMIT_RE = re.compile(
     r"|Claude AI usage limit reached"
     r"|Credit balance (?:is )?too low"
     r"|exhausted your daily quota"
-    r"|exceeded your current quota",
+    r"|exceeded your current quota"
+    r"|exceeded its monthly spending cap",
     re.IGNORECASE,
 )
 _LIMIT_TAIL = 2000  # 앞쪽에는 CLI가 되풀이해 찍은 지시 내용이 섞일 수 있어 끝부분만 본다

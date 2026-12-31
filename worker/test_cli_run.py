@@ -291,3 +291,8 @@ def test_run_notes_limit_per_cli(tmp_path):
         cli_run.run([str(ok)], timeout=10)
     assert j.limits["claude"]["status"] == "quota_exceeded" and j.limits["claude"]["reset_at"]
     assert j.limits["agy"] == {"status": "ok", "reset_at": None}
+
+
+def test_gemini_spending_cap_counts_as_limit():
+    text = "TerminalQuotaError: Your project has exceeded its monthly spending cap. Please go to AI Studio"
+    assert cli_run.LIMIT_RE.search(text)
