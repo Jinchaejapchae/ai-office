@@ -277,8 +277,8 @@ def note_limits(
 
 
 _AGY_QUOTA_RE = re.compile(
-    r"^\s*(?P<group>.+?)\s{2,}(?P<window>Weekly|Five Hour) Limit Remaining\s+(?P<left>\d{1,3})%"
-    r"(?:\s+(?P<reset>\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?: UTC)?)?",
+    r"^[ \t]*(?P<group>[^\t\n]+?)(?:\t+|[ ]{2,})(?P<window>Weekly|Five Hour) Limit Remaining[ \t]+(?P<left>\d{1,3})%"
+    r"(?:[ \t]+(?P<reset>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?)Z?(?: UTC)?)?",
     re.IGNORECASE | re.MULTILINE,
 )
 _AGY_WINDOW = {"weekly": "seven_day", "five hour": "five_hour"}
@@ -295,7 +295,9 @@ def agy_quota_limits(text: str, model: str = "") -> list[dict[str, Any]]:
         reset = None
         if m["reset"]:
             try:
-                reset = _dt.datetime.strptime(m["reset"], "%Y-%m-%d %H:%M").replace(tzinfo=_dt.timezone.utc).isoformat()
+                stamp = m["reset"].replace("T", " ")
+                fmt = "%Y-%m-%d %H:%M:%S" if stamp.count(":") == 2 else "%Y-%m-%d %H:%M"
+                reset = _dt.datetime.strptime(stamp, fmt).replace(tzinfo=_dt.timezone.utc).isoformat()
             except ValueError:
                 reset = None
         left = min(100, int(m["left"]))
@@ -325,6 +327,9 @@ def refresh_agy_limits(model: str = "", *, path: Path | None = None, timeout: in
     if not binary:
         return "agy 없음"
     env = {**os.environ, "PATH": search}  # systemd의 좁은 PATH에서도 agy가 node 등을 찾게
+    # 서버의 agy는 ssh로 로그인해 둔 계정을 SSH_CONNECTION이 있을 때만 찾는다(12-31 서버에서 확인).
+    # systemd 폴러엔 이 값이 없어 "Please sign in"이 나오므로, 없으면 자리용 값을 넣는다.
+    env.setdefault("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 22")
     try:
         proc = subprocess.run([binary, "usage"], capture_output=True, text=True, timeout=timeout,
                               stdin=subprocess.DEVNULL, env=env)

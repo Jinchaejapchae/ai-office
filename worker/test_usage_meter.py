@@ -137,6 +137,13 @@ def test_agy_quota_limits_reads_the_model_group():
     other = um.agy_quota_limits(AGY_USAGE, "claude-sonnet")
     assert [lim["resets_at"] for lim in other] == [None, None]
     assert um.agy_quota_limits("no quota here") == []
+    tabbed = ("Gemini Models\tWeekly Limit Remaining\t14%\t2027-01-03T23:43:34Z\n"
+              "Gemini Models\tFive Hour Limit Remaining\t100%\t2026-12-31T14:18:43Z\n"
+              "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n")
+    assert um.agy_quota_limits(tabbed, "gemini-4-neon") == [
+        {"window": "seven_day", "used_percent": 86.0, "resets_at": "2027-01-03T23:43:34+00:00"},
+        {"window": "five_hour", "used_percent": 0.0, "resets_at": "2026-12-31T14:18:43+00:00"},
+    ]
 
 
 def test_refresh_agy_limits_stores_limits(monkeypatch, tmp_path):
@@ -145,8 +152,11 @@ def test_refresh_agy_limits_stores_limits(monkeypatch, tmp_path):
     path = tmp_path / "usage.json"
     seen = {}
     monkeypatch.setattr(shutil, "which", lambda name, path=None: seen.update(path=path) or "/bin/agy")
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, AGY_USAGE, ""))
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setattr(subprocess, "run",
+                        lambda *a, **k: seen.update(env=k["env"]) or subprocess.CompletedProcess(a, 0, AGY_USAGE, ""))
     assert um.refresh_agy_limits("gemini-4-neon", path=path) == "ok"
+    assert seen["env"]["SSH_CONNECTION"]
     assert ".antigravity" in seen["path"]
     assert um.snapshot(path=path)["antigravity"]["limits"][0]["used_percent"] == 86.0
 
