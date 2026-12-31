@@ -147,3 +147,27 @@ def test_refresh_agy_limits_stores_limits(monkeypatch, tmp_path):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, AGY_USAGE, ""))
     assert um.refresh_agy_limits("gemini-4-neon", path=path)
     assert um.snapshot(path=path)["antigravity"]["limits"][0]["used_percent"] == 86.0
+
+
+def test_codex_session_limits_reads_and_deletes_only_this_run(tmp_path):
+    import json as _json
+    import time as _time
+    work = tmp_path / "ai-office-x1"  # already removed, like a finished run's temp folder
+    day = tmp_path / "home" / "sessions" / "2026" / "12" / "31"
+    day.mkdir(parents=True)
+    rl = {"limit_id": "codex", "primary": {"used_percent": 7.0, "window_minutes": 43200, "resets_at": 1799806203},
+          "secondary": None, "plan_type": "free"}
+    ours = day / "rollout-a.jsonl"
+    ours.write_text("\n".join([
+        _json.dumps({"type": "session_meta", "payload": {"id": "a", "cwd": str(work)}}),
+        _json.dumps({"type": "event_msg", "payload": {"type": "token_count", "rate_limits": rl}}),
+    ]))
+    other = day / "rollout-b.jsonl"
+    other.write_text(_json.dumps({"type": "session_meta", "payload": {"id": "b", "cwd": "/elsewhere"}}))
+    running = tmp_path / "ai-office-x2"
+    running.mkdir()
+    live = day / "rollout-c.jsonl"
+    live.write_text(_json.dumps({"type": "session_meta", "payload": {"id": "c", "cwd": str(running)}}))
+    limits = um.codex_session_limits(_time.time() - 1, home=tmp_path / "home")
+    assert limits == [{"window": "monthly", "used_percent": 7.0, "resets_at": "2027-01-13T02:10:03+00:00"}]
+    assert not ours.exists() and other.exists() and live.exists()

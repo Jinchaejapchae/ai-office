@@ -327,6 +327,89 @@ def refresh_agy_limits(model: str = "", *, path: Path | None = None, timeout: in
     return True
 
 
+_CODEX_WINDOWS = {300: "five_hour", 1440: "daily", 10080: "seven_day", 43200: "monthly"}
+
+
+def codex_rate_limits(rate_limits: Any) -> list[dict[str, Any]]:
+    """Codex 세션 기록의 rate_limits(primary·secondary)를 메뉴 한도로 바꾼다."""
+    if not isinstance(rate_limits, dict):
+        return []
+    limits = []
+    for key in ("primary", "secondary"):
+        lim = rate_limits.get(key)
+        if not isinstance(lim, dict) or lim.get("used_percent") is None:
+            continue
+        try:
+            used = float(lim["used_percent"])
+            minutes = int(lim.get("window_minutes") or 0)
+        except (TypeError, ValueError):
+            continue
+        # Codex already gives 0–100, so 0.5 means half a percent (no 0–1 guess here).
+        limits.append({"window": _CODEX_WINDOWS.get(minutes, key),
+                       "used_percent": round(min(100.0, max(0.0, used)), 1),
+                       "resets_at": _iso_from_any(lim.get("resets_at"))})
+    return limits[:MAX_LIMITS]
+
+
+def codex_session_limits(since: float, *, home: Path | None = None) -> list[dict[str, Any]]:
+    """비서실이 끝낸 Codex 실행의 세션 기록에서 한도를 읽고 그 기록 파일은 지운다.
+
+    비서실 실행은 임시 폴더 ai-office-*에서 돌고 끝나면 그 폴더가 지워진다. cwd가 그런 폴더이고
+    이미 없어진 기록만 건드리므로, 사용자의 다른 Codex 기록이나 아직 도는 실행은 그대로 둔다.
+    """
+    root = home or Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    sessions = root / "sessions"
+    if not sessions.is_dir():
+        return []
+    limits: list[dict[str, Any]] = []
+    for f in sessions.glob("*/*/*/rollout-*.jsonl"):
+        try:
+            if f.stat().st_mtime < since - 5:
+                continue
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        try:
+            meta = json.loads(lines[0]) if lines else {}
+        except ValueError:
+            continue
+        cwd = ((meta.get("payload") or {}).get("cwd") if isinstance(meta, dict) else None) or ""
+        if not cwd or not Path(cwd).name.startswith("ai-office-") or Path(cwd).exists():
+            continue
+        for line in reversed(lines):
+            if "rate_limits" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            found = _find_key(obj, "rate_limits")
+            if found is not None:
+                limits = codex_rate_limits(found)
+                break
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    return limits
+
+
+def _find_key(obj: Any, key: str) -> Any:
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            got = _find_key(v, key)
+            if got is not None:
+                return got
+    elif isinstance(obj, list):
+        for v in obj:
+            got = _find_key(v, key)
+            if got is not None:
+                return got
+    return None
+
+
 def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> dict[str, dict[str, Any]]:
     """비서 이름별 보고용 사용량. 지난 한도(초기화 시각이 지난 것)는 뺀다."""
     path = path or usage_file()
