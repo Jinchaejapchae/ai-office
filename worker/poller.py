@@ -1152,15 +1152,17 @@ def usage_report_once(relay_url: str, api_key: str, sources: list[str]) -> str:
             results.append(f"{payload['source']} 실패({type(exc).__name__}: {str(exc)[:80]})")
             raise
 
+    agy = ""
     if "antigravity" in sources:
         try:
-            usage_meter.refresh_agy_limits(os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon"))
-        except Exception:  # noqa: BLE001 - a quota read must never stop the report
-            pass
+            agy = usage_meter.refresh_agy_limits(os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon"))
+        except Exception as exc:  # noqa: BLE001 - a quota read must never stop the report
+            agy = f"오류({type(exc).__name__})"
     usage_meter.report(post, sources)
+    tail = f" / agy 한도 {agy}" if agy else ""
     if not results:
-        return f"사용량 보고: 아직 기록 없음 ({usage_meter.usage_file()})"
-    return "사용량 보고: " + ", ".join(results)
+        return f"사용량 보고: 아직 기록 없음 ({usage_meter.usage_file()}){tail}"
+    return "사용량 보고: " + ", ".join(results) + tail
 
 
 def start_usage_reporter(relay_url: str, api_key: str, sources: list[str], interval: int = USAGE_REPORT_SEC) -> threading.Thread | None:

@@ -303,28 +303,39 @@ def agy_quota_limits(text: str, model: str = "") -> list[dict[str, Any]]:
     return limits[:MAX_LIMITS]
 
 
-def refresh_agy_limits(model: str = "", *, path: Path | None = None, timeout: int = 20) -> bool:
-    """모델을 부르지 않고 `agy usage`로 Antigravity 남은 한도를 읽어 둔다. 읽었으면 True."""
+AGY_BIN_DIRS = (
+    Path.home() / ".antigravity" / "antigravity" / "bin",
+    Path.home() / ".local" / "bin",
+    Path.home() / ".npm-global" / "bin",
+    Path("/usr/local/bin"),
+    Path("/opt/homebrew/bin"),
+)
+
+
+def refresh_agy_limits(model: str = "", *, path: Path | None = None, timeout: int = 20) -> str:
+    """모델을 부르지 않고 `agy usage`로 Antigravity 남은 한도를 읽어 둔다. 결과를 짧게 돌려준다(로그용)."""
     if os.environ.get("AI_OFFICE_AGY_USAGE", "1").strip() == "0":
-        return False
+        return "꺼짐"
     import shutil
     import subprocess
 
-    binary = shutil.which("agy") or next(
-        (str(p) for p in (Path.home() / ".local/bin/agy", Path("/usr/local/bin/agy")) if p.exists()), None
-    )
+    dirs = [str(d) for d in AGY_BIN_DIRS]
+    search = os.pathsep.join([os.environ.get("PATH", ""), *dirs])
+    binary = shutil.which("agy", path=search)
     if not binary:
-        return False
+        return "agy 없음"
+    env = {**os.environ, "PATH": search}  # systemd의 좁은 PATH에서도 agy가 node 등을 찾게
     try:
         proc = subprocess.run([binary, "usage"], capture_output=True, text=True, timeout=timeout,
-                              stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return False
+                              stdin=subprocess.DEVNULL, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"실행 실패({type(exc).__name__})"
     limits = agy_quota_limits(proc.stdout, model)
     if not limits:
-        return False
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or [""]
+        return f"읽지 못함(rc={proc.returncode} {tail[0][:80]})"
     note_limits("agy", limits, path=path)
-    return True
+    return "ok"
 
 
 _CODEX_WINDOWS = {300: "five_hour", 1440: "daily", 10080: "seven_day", 43200: "monthly"}

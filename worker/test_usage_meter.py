@@ -143,9 +143,11 @@ def test_refresh_agy_limits_stores_limits(monkeypatch, tmp_path):
     import subprocess
     import shutil
     path = tmp_path / "usage.json"
-    monkeypatch.setattr(shutil, "which", lambda name: "/bin/agy")
+    seen = {}
+    monkeypatch.setattr(shutil, "which", lambda name, path=None: seen.update(path=path) or "/bin/agy")
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, AGY_USAGE, ""))
-    assert um.refresh_agy_limits("gemini-4-neon", path=path)
+    assert um.refresh_agy_limits("gemini-4-neon", path=path) == "ok"
+    assert ".antigravity" in seen["path"]
     assert um.snapshot(path=path)["antigravity"]["limits"][0]["used_percent"] == 86.0
 
 
