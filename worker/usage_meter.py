@@ -287,15 +287,18 @@ def snapshot(*, path: Path | None = None, now: _dt.datetime | None = None) -> di
         entry = _rolled(dict(raw), now)
         limits = []
         for lim in entry.get("limits") or []:
-            reset = lim.get("resets_at") if isinstance(lim, dict) else None
+            if not isinstance(lim, dict):
+                continue
+            reset = lim.get("resets_at")
             if reset:
                 try:
-                    if _dt.datetime.fromisoformat(reset) <= now:
-                        continue
+                    passed = _dt.datetime.fromisoformat(reset) <= now
                 except ValueError:
                     continue
-            if isinstance(lim, dict):
-                limits.append(lim)
+                if passed:
+                    # The window started over and nothing has used it since: show it empty until the next answer.
+                    lim = {**lim, "used_percent": 0.0, "resets_at": None}
+            limits.append(lim)
         out[source] = {
             "today": entry.get("today") or _empty_counts(),
             "this_month": entry.get("this_month") or _empty_counts(),
@@ -309,7 +312,11 @@ def report(post_fn, sources: Iterable[str] | None = None, *, path: Path | None =
     """post_fn(payload)로 비서마다 보낸다. 보낸 개수를 돌려준다. 오류는 삼킨다."""
     wanted = set(sources) if sources else None
     sent = 0
-    for source, usage in snapshot(path=path).items():
+    snap = snapshot(path=path)
+    # Models that have not answered yet still get a row (today 0) from the moment the app opens.
+    for source in sorted((wanted or set()) & set(BACKEND_SOURCE.values())):
+        snap.setdefault(source, {"today": _empty_counts(), "this_month": _empty_counts(), "limits": [], "limits_at": None})
+    for source, usage in snap.items():
         if wanted is not None and source not in wanted:
             continue
         try:

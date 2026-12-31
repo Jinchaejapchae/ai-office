@@ -1267,7 +1267,9 @@ enum ModelUsageFormat {
         if status?.status == "quota_exceeded" {
             return ModelUsageInfo(bar: 0, text: "한도 소진", sub: countdown(status?.reset_at) ?? "초기화 시각 모름", low: true)
         }
-        if let today = usage?.today, let calls = today.calls, calls > 0 {
+        if let today = usage?.today {
+            // 보고가 있으면 아직 답하지 않은 날(0회)도 앱을 열자마자 줄을 보여 준다.
+            let calls = today.calls ?? 0
             let tokens = (today.input_tokens ?? 0) + (today.output_tokens ?? 0)
             return ModelUsageInfo(bar: nil, text: "오늘 \(calls)회",
                                   sub: tokens > 0 ? "오늘 토큰 \(self.tokens(tokens))" : "남은 한도는 알려 주지 않는 모델",

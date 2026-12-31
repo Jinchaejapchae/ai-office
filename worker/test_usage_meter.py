@@ -60,7 +60,7 @@ def test_record_and_snapshot_roll_over_days_and_drop_past_limits(tmp_path):
     snap2 = um.snapshot(path=path, now=later)
     assert snap2["claude"]["today"]["calls"] == 0
     assert snap2["claude"]["this_month"]["calls"] == 0
-    assert snap2["claude"]["limits"] == []
+    assert snap2["claude"]["limits"] == [{"window": "five_hour", "used_percent": 0.0, "resets_at": None}]
 
 
 def test_report_filters_sources_and_swallows_errors(tmp_path):
@@ -76,7 +76,10 @@ def test_report_filters_sources_and_swallows_errors(tmp_path):
 
     assert um.report(post, ["claude", "antigravity"], path=path) == 1
     assert sent[0]["source"] == "claude" and sent[0]["today"]["calls"] == 1
-    assert um.report(post, ["gpt"], path=path) == 0
+    sent.clear()
+    assert um.report(post, ["gpt"], path=path) == 1  # a model with no answers yet still gets a zero row
+    assert sent == [{"source": "gpt", "today": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
+                     "this_month": {"calls": 0, "input_tokens": 0, "output_tokens": 0}, "limits": [], "limits_at": None}]
 
 
 def test_meter_can_be_turned_off(tmp_path, monkeypatch):

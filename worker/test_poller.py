@@ -1171,7 +1171,7 @@ def test_usage_reporter_off_and_posts_to_agent_usage(monkeypatch):
 def test_usage_report_once_summarizes_results(monkeypatch, tmp_path):
     import usage_meter
     monkeypatch.setenv("AI_OFFICE_USAGE_FILE", str(tmp_path / "usage.json"))
-    assert poller.usage_report_once("https://r", "k", ["claude"]).startswith("사용량 보고: 아직 기록 없음")
+    assert poller.usage_report_once("https://r", "k", []).startswith("사용량 보고: 아직 기록 없음")
     usage_meter.record("claude")
     usage_meter.record("agy")
 
