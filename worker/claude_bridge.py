@@ -29,7 +29,9 @@ CWD-independent. Never prints or logs secrets.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -37,7 +39,12 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:  # Windows: thread lock only
+    fcntl = None  # type: ignore[assignment]
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,10 +73,39 @@ WORK_TIMEOUT_SEC = cli_run.WORK_TIMEOUT_SEC
 AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon").strip()
 AGY_FAST_MODEL = os.environ.get("AI_OFFICE_AGY_FAST_MODEL", "gemini-helium").strip()
 
+LOCK_DIR = Path(os.environ.get("AI_OFFICE_LOCK_DIR", str(CONFIG_DIR / "locks")))
+
 _SESSIONS_LOCK = threading.Lock()
 _PENDING_LOCK = threading.Lock()
 _REPO_WORK_LOCKS_GUARD = threading.Lock()
 _REPO_WORK_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    """Hold an exclusive lock on `lock_path` that other threads and processes also respect.
+
+    The responder loads this module afresh for every call (and may run it as a separate
+    process), so a module-level threading.Lock alone never stopped two assistants working
+    the same repo at once. flock on a file in the config folder does.
+    """
+    if fcntl is None:
+        yield
+        return
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+")
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    finally:
+        fh.close()
 
 # Tags may come wrapped in Markdown (`**[작업]**`, `` `[코딩분업]` ``), as assistants often bold them.
 # Keep in step with CODING_ALREADY_TAGGED_RE in the web app.
@@ -434,7 +470,9 @@ def is_owner_direct_item(item: dict[str, Any]) -> bool:
     return False
 
 
-def _get_repo_work_lock(repo_path: Path) -> threading.Lock:
+@contextlib.contextmanager
+def _get_repo_work_lock(repo_path: Path, lock_dir: Path | None = None) -> Iterator[None]:
+    """One code run per repo at a time, across threads, reloads of this module and processes."""
     try:
         key = str(repo_path.resolve())
     except OSError:
@@ -444,7 +482,9 @@ def _get_repo_work_lock(repo_path: Path) -> threading.Lock:
         if lock is None:
             lock = threading.Lock()
             _REPO_WORK_LOCKS[key] = lock
-        return lock
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    with lock, _file_lock((lock_dir or LOCK_DIR) / f"repo-{digest}.lock"):
+        yield
 
 
 def validate_new_project_name(raw_name: str) -> tuple[bool, str]:
@@ -607,15 +647,20 @@ def is_merge_reply(text: str) -> bool:
     return bool(body and MERGE_REPLY_RE.match(body))
 
 
-# The exact words the room's approval card buttons send (web app sendQuickBridgeAction).
-CARD_BUTTON_REPLY_RE = re.compile(r"^(?:승인|취소|올려|유지|머지)$")
+# The exact words the room's approval card buttons send (web app sendQuickBridgeAction),
+# plus a typed "승인해줘" (e.g. `@전체 승인`), which means the same thing.
+CARD_BUTTON_REPLY_RE = re.compile(r"^(?:승인(?:해|해줘|합니다|할게)?|취소|올려|유지|머지)[!.~\s]*$")
 
 
 def no_pending_card_reply(text: str) -> str | None:
     """A card button pressed when nothing waits any more: say so instead of chatting about it."""
     body = _strip_leading_mentions(text).strip()
     if body and CARD_BUTTON_REPLY_RE.match(body):
-        return "지금 이 대화에서 승인을 기다리는 작업이 없어요. 이미 처리됐거나 더 새 요청으로 바뀌었어요."
+        return (
+            "지금 이 대화에서 제게 승인을 기다리는 작업이 없어요. 이미 처리됐거나, 제게 넘어온 요청에 "
+            "`[코딩분업]`·`[작업]` 태그나 저장소 이름이 없어서 승인 카드가 안 만들어졌을 수 있어요. "
+            "코딩 요청을 저장소 이름과 함께 다시 보내 주시면 계획과 승인 카드를 띄울게요."
+        )
     return None
 
 
@@ -665,19 +710,19 @@ def _write_pending_unlocked(data: dict[str, dict[str, Any]], pending_file: Path)
 
 
 def get_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[str, Any] | None:
-    with _PENDING_LOCK:
+    with _PENDING_LOCK, _file_lock(pending_file.with_suffix(".lock")):
         return _read_pending_unlocked(pending_file).get(key)
 
 
 def save_pending_work(key: str, record: dict[str, Any], pending_file: Path = PENDING_WORK_FILE) -> None:
-    with _PENDING_LOCK:
+    with _PENDING_LOCK, _file_lock(pending_file.with_suffix(".lock")):
         data = _read_pending_unlocked(pending_file)
         data[key] = {**record, "created_ts": _dt.datetime.now(_dt.timezone.utc).timestamp()}
         _write_pending_unlocked(data, pending_file)
 
 
 def pop_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[str, Any] | None:
-    with _PENDING_LOCK:
+    with _PENDING_LOCK, _file_lock(pending_file.with_suffix(".lock")):
         data = _read_pending_unlocked(pending_file)
         entry = data.pop(key, None)
         _write_pending_unlocked(data, pending_file)

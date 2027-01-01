@@ -69,7 +69,7 @@ PERSONAS = {
         "간단한 대화·질문·일정·아이디어는 네가 직접 따뜻하고 간결하게 1~3문장으로 바로 답하고, "
         "실제 링크나 파일이 포함된 영상/오디오/이미지 다운로드·편집·새 파일 생성 실행 요청이 오면 '불가능하다'고 거절하지 말고 @안티그래비티 에게 실행을 넘겨라(로컬 권한 확인 후 격리 폴더에서 직접 처리한다). "
         "단, 아직 링크·파일 없이 '누가 가능한지·어떻게 하는지'만 묻는 안내 질문에는 @ 기호를 붙이지 말고 일반 이름('안티그래비티가 담당해요')으로 직접 답해라. "
-        "`[코딩분업]` 요청이 오면: (1) 대상 저장소명 또는 `[새프로젝트:이름]` 태그를 그대로 유지해 적고, "
+        "`[코딩분업]` 요청이 오면: (1) 답 맨 앞에 `[코딩분업]` 태그와 대상 저장소명(또는 `[새프로젝트:이름]` 태그)을 그대로 적고, "
         "(2) 서로 파일이 겹치지 않게 `@Claude`(핵심 로직·백엔드·상태·테스트)와 `@Antigravity`(UI·스타일·상호작용·교차검토)로 역할을 짧고 명확히 나눠 배정하며, "
         "(3) 절대 `[작업]` 태그는 쓰지 마라(두 비서가 읽기 전용 사전 점검 후 승인 카드를 띄우도록). "
         "마지막에 '두 비서 계획을 보신 뒤 `@전체 승인`이나 승인 버튼을 눌러 주시면 같은 브랜치에서 충돌 없이 순차 진행합니다'라고 1줄로 안내해라. "
@@ -1105,18 +1105,40 @@ _DEFAULT_CALL_AGY = _call_agy
 _DEFAULT_CALL_CODEX = _call_codex
 
 
-def _load_claude_bridge():
-    bridge_path = Path(__file__).resolve().parent / "claude_bridge.py"
-    if not bridge_path.is_file():
-        return None
-    import importlib.util
+_MODULE_CACHE: dict[str, tuple[float, Any]] = {}
+_MODULE_CACHE_LOCK = threading.Lock()
 
-    spec = importlib.util.spec_from_file_location("ai_office_claude_bridge", bridge_path)
-    if not spec or not spec.loader:
+
+def _load_worker_module(file_name: str, module_name: str):
+    """Load a sibling module once and reuse it, so its locks and state are shared by every call.
+
+    Loading it afresh on each call gave every call its own threading locks, so two assistants
+    could edit one repo at the same time. A changed file (a deploy) is loaded again.
+    """
+    path = Path(__file__).resolve().parent / file_name
+    if not path.is_file():
         return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    with _MODULE_CACHE_LOCK:
+        cached = _MODULE_CACHE.get(module_name)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(module_name, path)
+        if not spec or not spec.loader:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _MODULE_CACHE[module_name] = (mtime, mod)
+        return mod
+
+
+def _load_claude_bridge():
+    return _load_worker_module("claude_bridge.py", "ai_office_claude_bridge")
 
 
 def _call_claude_plain(full_prompt: str, *, fast: bool = False, extra_dirs: list[Path] | None = None) -> str | None:
@@ -1181,17 +1203,7 @@ def _call_agy_for_item(item: dict[str, Any], system: str, user_prompt: str, full
 
 
 def _load_local_task_runner():
-    runner_path = Path(__file__).resolve().parent / "local_task_runner.py"
-    if not runner_path.is_file():
-        return None
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("ai_office_local_task_runner", runner_path)
-    if not spec or not spec.loader:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    return _load_worker_module("local_task_runner.py", "ai_office_local_task_runner")
 
 
 def _has_repo_bridge_priority(source: str, item: dict[str, Any]) -> bool:
@@ -1211,6 +1223,50 @@ def _has_repo_bridge_priority(source: str, item: dict[str, Any]) -> bool:
     except Exception:
         return False
     return False
+
+
+_CODING_HANDOFF_MENTION_RE = re.compile(r"@(?:Claude|클로드|Antigravity|안티그래비티|안티|전체|all)", re.IGNORECASE)
+
+
+def _carry_coding_division_tag(item: dict[str, Any], reply: str) -> str:
+    """Keep the owner's `[코딩분업] <repo>` on Muse's hand-off so Claude and Antigravity put up approval cards.
+
+    The coding assistants plan read-only and save an approval card only when the text they answer
+    carries the tag (or a code-change phrase) and names a repo. Muse often rewrites the request
+    without either, and then the owner's approval button had nothing to start.
+    """
+    text = str(reply or "")
+    if not text or text.strip() == "__PASS__" or not _CODING_HANDOFF_MENTION_RE.search(text):
+        return text
+    bridge = _load_claude_bridge()
+    if bridge is None:
+        return text
+    if not bridge.is_code_room_item(item):
+        return text
+    senders = item.get("answer_senders")
+    texts = item.get("answer_to") or [str(item.get("message") or "")]
+    if isinstance(senders, list) and len(senders) == len(texts):
+        owner_texts = [str(t) for t, who in zip(texts, senders) if who == "web"]
+    else:
+        owner_texts = [str(t) for t in texts] if item.get("is_owner_direct") else []
+    owner_text = "\n".join(owner_texts)
+    if not bridge.CODING_DIVISION_RE.search(owner_text):
+        return text
+    if bridge.CODING_DIVISION_RE.search(text) or bridge.is_work_trigger(text):
+        head = ""
+    else:
+        head = "[코딩분업]"
+    new_project = bridge.NEW_PROJECT_TAG_RE.search(owner_text)
+    if new_project and not bridge.NEW_PROJECT_TAG_RE.search(text):
+        head = f"{head} {new_project.group(0)}".strip()
+    else:
+        try:
+            matched = bridge.resolve_repo_from_text(owner_text)
+        except Exception:  # noqa: BLE001 - tagging is best effort
+            matched = None
+        if matched and bridge.resolve_repo_from_text(text, {matched[0]: matched[1]}) is None:
+            head = f"{head} {matched[0]}".strip()
+    return f"{head}\n{text}" if head else text
 
 
 def generate_reply_with_files(
@@ -1288,6 +1344,7 @@ def generate_reply_with_files(
             elif reply:
                 if source == "muse":
                     usage_meter.record("muse", via=name)  # 뮤즈 줄에 실제로 답한 모델의 한도를 보여 주려고
+                    reply = _carry_coding_division_tag(item, reply)
                 return (name, reply, [])
         except Exception as exc:
             errors.append(f"{name}: {exc}")
