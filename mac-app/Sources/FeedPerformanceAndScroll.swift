@@ -771,6 +771,9 @@ struct FeedScrollSectionView: View {
     @State private var settledFeedWidth: CGFloat = 0
     @State private var feedWidthSettleTask: Task<Void, Never>?
     @State private var visibleWindowCount: Int = 60
+    /// 창 가장자리를 끄는 동안 고정해 두는 대화 내용 폭. 끄는 동안 매 프레임 모든 답을 다시 줄바꿈하면
+    /// 창 크기 조절이 크게 버벅인다. 끌기가 끝나면 nil로 돌리고 한 번만 새 폭으로 맞춘다.
+    @State private var liveResizeFrozenWidth: CGFloat? = nil
     @State private var suppressUnpinUntil: Date = .distantPast
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool, settle: Bool, forceBottom: Bool = false) {
@@ -969,6 +972,9 @@ struct FeedScrollSectionView: View {
                                             }
                                         )
                                 }
+                                // 끄는 동안: 안쪽은 고정 폭, 바깥은 지금 창 폭. 왼쪽에 붙여 두고, 넘치는 오른쪽은 스크롤 칸 밖이라 잠깐 가려진다.
+                                .frame(width: liveResizeFrozenWidth, alignment: .leading)
+                                .frame(width: liveResizeFrozenWidth == nil ? nil : max(0, outerGeo.size.width - 32), alignment: .leading)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 12)
@@ -980,7 +986,27 @@ struct FeedScrollSectionView: View {
                             .onAppear {
                                 if settledFeedWidth == 0 { settledFeedWidth = measuredFeedWidth }
                             }
+                            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { _ in
+                                // 끄는 동안에는 지금 폭 그대로 둔다(좁히면 오른쪽이 잠깐 가려지고, 넓히면 잠깐 빈칸이 생긴다).
+                                feedWidthSettleTask?.cancel()
+                                liveResizeFrozenWidth = max(0, outerGeo.size.width - 32)
+                            }
+                            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
+                                // 바깥 창 폭(feedTargetWidth)이 먼저 새 값으로 바뀐 뒤에 풀도록 한 박자 늦춘다.
+                                DispatchQueue.main.async {
+                                    var noAnim = Transaction()
+                                    noAnim.disablesAnimations = true
+                                    withTransaction(noAnim) { liveResizeFrozenWidth = nil }
+                                }
+                            }
+                            .onChange(of: liveResizeFrozenWidth) { _, frozen in
+                                guard frozen == nil else { return }
+                                var noAnim = Transaction()
+                                noAnim.disablesAnimations = true
+                                withTransaction(noAnim) { settledFeedWidth = measuredFeedWidth }
+                            }
                             .onChange(of: measuredFeedWidth) { _, newWidth in
+                                if liveResizeFrozenWidth != nil { return }  // 끌기가 끝나면 한 번에 맞춘다
                                 feedWidthSettleTask?.cancel()
                                 if settledFeedWidth == 0 {
                                     settledFeedWidth = newWidth
