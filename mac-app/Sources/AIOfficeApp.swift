@@ -6093,6 +6093,8 @@ struct ContentView: View {
     @State private var showModelPopover: Bool = false
     @State private var showCodingPopover: Bool = false
     @State private var windowWidth: CGFloat = 0
+    /// 창 가장자리를 끄는 중이면 windowWidth를 매 프레임 바꾸지 않는다. 바꿀 때마다 화면 전체를 다시 그려서 버벅인다.
+    @State private var isWindowLiveResizing: Bool = false
 
     /// 사이드바가 다 열리고 닫힌 뒤의 대화 칸 폭. 스프링 중간값이 아니라 끝값이라 토글할 때 한 번만 바뀐다.
     /// 말풍선 폭을 이 값으로 미리 맞춰 두면 사이드바가 움직이는 동안 글자를 다시 줄바꿈하지 않는다.
@@ -6139,7 +6141,16 @@ struct ContentView: View {
                 GeometryReader { geo in
                     Color.clear
                         .onAppear { windowWidth = geo.size.width }
-                        .onChange(of: geo.size.width) { _, w in windowWidth = w }
+                        .onChange(of: geo.size.width) { _, w in
+                            if !isWindowLiveResizing { windowWidth = w }
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willStartLiveResizeNotification)) { _ in
+                            isWindowLiveResizing = true
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndLiveResizeNotification)) { _ in
+                            isWindowLiveResizing = false
+                            windowWidth = geo.size.width
+                        }
                 }
             )
             .animation(OfficeMotion.sidebar, value: store.showSessions)
