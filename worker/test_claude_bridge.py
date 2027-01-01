@@ -1062,3 +1062,124 @@ def test_card_button_with_nothing_pending_says_so(tmp_path):
     )
     assert "승인을 기다리는 작업이 없어요" in out
     assert not log_file.exists()
+
+
+def test_muse_handoff_without_tag_gets_tag_back_and_approval_starts_work(tmp_path, monkeypatch):
+    """Muse rewrote `[코딩분업] demo-repo ...` without the tag, so Claude put up no card and the
+    owner's approval started nothing. The responder now puts the owner's tag and repo back."""
+    repos_root = tmp_path / "repos"
+    repo = _make_git_repo(repos_root, "demo-repo")
+    monkeypatch.setenv("AI_OFFICE_REPOS_DIR", str(repos_root))
+    pending_file = tmp_path / "pending.json"
+    sessions = tmp_path / "sess.json"
+    fake_claude, _ = _make_fake_claude(tmp_path, mode="edit_file")
+
+    untagged = "@Claude 로그인 흐름의 상태 관리 부분을 맡아 주세요."
+    plain = {"id": "m0", "source": "claude", "room": "lee", "session_id": "s-m",
+             "is_owner_direct": False, "answer_senders": ["muse"], "answer_to": [untagged]}
+    out = bridge.run_claude_linked(
+        str(fake_claude), plain, "SYS", "P", clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "로컬 작업 승인 대기" not in out  # the old failure: nothing for the button to start
+
+    muse_item = {"id": "m1", "source": "muse", "room": "lee", "session_id": "s-m",
+                 "is_owner_direct": True, "answer_senders": ["web"],
+                 "answer_to": ["@뮤즈 [코딩분업] demo-repo 로그인 버그 고쳐줘"]}
+    tagged = responder._carry_coding_division_tag(muse_item, untagged)
+    assert tagged.startswith("[코딩분업] demo-repo\n")
+    assert untagged in tagged
+
+    handoff = {**plain, "id": "m2", "answer_to": [tagged]}
+    plan = bridge.run_claude_linked(
+        str(fake_claude), handoff, "SYS", "P", clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "로컬 작업 승인 대기" in plan
+
+    approve = {"id": "m3", "source": "claude", "room": "lee", "session_id": "s-m",
+               "is_owner_direct": True, "answer_senders": ["web"], "answer_to": ["@Claude 승인"]}
+    work = bridge.run_claude_linked(
+        str(fake_claude), approve, "SYS", "OK", clean_reply_fn=responder._clean_reply,
+        search_roots=[repos_root], sessions_file=sessions, pending_file=pending_file,
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "작업 브랜치" in work
+    branch = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+    assert branch.startswith("ai-office/")
+
+
+def test_muse_tag_carry_leaves_other_replies_alone(tmp_path, monkeypatch):
+    repos_root = tmp_path / "repos"
+    _make_git_repo(repos_root, "demo-repo")
+    monkeypatch.setenv("AI_OFFICE_REPOS_DIR", str(repos_root))
+    owner = {"id": "x", "source": "muse", "room": "lee", "session_id": "s",
+             "is_owner_direct": True, "answer_senders": ["web"],
+             "answer_to": ["@뮤즈 [코딩분업] demo-repo 고쳐줘"]}
+    # Already tagged with repo: unchanged.
+    done = "[코딩분업] demo-repo\n@Claude 백엔드 맡아줘"
+    assert responder._carry_coding_division_tag(owner, done) == done
+    # No hand-off to a coding assistant: unchanged.
+    assert responder._carry_coding_division_tag(owner, "네, 알겠어요.") == "네, 알겠어요."
+    assert responder._carry_coding_division_tag(owner, "__PASS__") == "__PASS__"
+    # The owner did not ask for coding division: unchanged.
+    chat = {**owner, "answer_to": ["@뮤즈 demo-repo 어때?"]}
+    assert responder._carry_coding_division_tag(chat, "@Claude 봐줘") == "@Claude 봐줘"
+    # Another assistant's words are not the owner's request.
+    relayed = {**owner, "is_owner_direct": False, "answer_senders": ["gemini"]}
+    assert responder._carry_coding_division_tag(relayed, "@Claude 봐줘") == "@Claude 봐줘"
+    # A guest room never gets the tag.
+    guest = {**owner, "room": "guest"}
+    assert responder._carry_coding_division_tag(guest, "@Claude 봐줘") == "@Claude 봐줘"
+    # New project tag is carried as is.
+    newp = {**owner, "answer_to": ["@뮤즈 [코딩분업] [새프로젝트:memo-app] 만들어줘"]}
+    assert responder._carry_coding_division_tag(newp, "@Claude 백엔드") == "[코딩분업] [새프로젝트:memo-app]\n@Claude 백엔드"
+
+
+def test_typed_approval_with_nothing_pending_explains_why(tmp_path):
+    fake_claude, log_file = _make_fake_claude(tmp_path, mode="normal")
+    item = {"id": "c2", "source": "claude", "room": "lee", "session_id": "s1",
+            "is_owner_direct": True, "answer_senders": ["web"], "answer_to": ["@전체 승인해줘"]}
+    out = bridge.run_claude_linked(
+        str(fake_claude), item, "SYS", "USER",
+        clean_reply_fn=responder._clean_reply, search_roots=[],
+        sessions_file=tmp_path / "s.json", pending_file=tmp_path / "p.json",
+        chat_workdir=tmp_path / "wd",
+    )
+    assert "[코딩분업]" in out and "저장소 이름" in out
+    assert not log_file.exists()
+
+
+def test_repo_work_lock_holds_across_separate_module_loads(tmp_path):
+    """The responder used to load the bridge afresh per call, so each call had its own lock."""
+    import threading
+    import time
+
+    other = _load("test_claude_bridge_mod_second", "claude_bridge.py")
+    repo = tmp_path / "r"
+    repo.mkdir()
+    lock_dir = tmp_path / "locks"
+    order: list[str] = []
+    entered = threading.Event()
+
+    def first():
+        with bridge._get_repo_work_lock(repo, lock_dir=lock_dir):
+            order.append("a-in")
+            entered.set()
+            time.sleep(0.3)
+            order.append("a-out")
+
+    t = threading.Thread(target=first)
+    t.start()
+    entered.wait(5)
+    with other._get_repo_work_lock(repo, lock_dir=lock_dir):
+        order.append("b-in")
+    t.join()
+    if bridge.fcntl is not None:
+        assert order == ["a-in", "a-out", "b-in"]
+
+
+def test_responder_reuses_one_bridge_module():
+    assert responder._load_claude_bridge() is responder._load_claude_bridge()
