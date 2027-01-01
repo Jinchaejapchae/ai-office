@@ -92,6 +92,10 @@ GEMINI_MODEL = os.environ.get("AI_OFFICE_GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_FALLBACK_MODEL = os.environ.get("AI_OFFICE_GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
 AGY_MODEL = os.environ.get("AI_OFFICE_AGY_MODEL", "gemini-4-neon")
 AGY_FAST_MODEL = os.environ.get("AI_OFFICE_AGY_FAST_MODEL", "gemini-helium")
+# 제미나이 can answer through the Antigravity CLI (Google sign-in, no API key) when the Gemini CLI
+# and the API key both fail. It answers with Helium, while Antigravity itself keeps Neon.
+# Set AI_OFFICE_GEMINI_AGY_MODEL to another model, or to an empty value for Antigravity's own.
+GEMINI_AGY_MODEL = os.environ.get("AI_OFFICE_GEMINI_AGY_MODEL", "gemini-helium").strip()
 OPENAI_MODEL = os.environ.get("AI_OFFICE_OPENAI_MODEL", "gpt-5.4-mini")
 GEMINI_KEYCHAIN_SERVICE = "jarvis-gemini"  # The key 자비스 허브 already uses. Stays in the Mac keychain.
 
@@ -500,7 +504,15 @@ def _counted(backend: str):
 
 
 @_counted("agy")
-def _call_agy(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra_dirs: list[Path] | None = None) -> str | None:
+def _call_agy(
+    full_prompt: str,
+    timeout: int = 120,
+    *,
+    fast: bool = False,
+    extra_dirs: list[Path] | None = None,
+    model: str | None = None,
+) -> str | None:
+    """Antigravity CLI. `model` picks a model for this call (e.g. the 제미나이 seat's own choice)."""
     bin_path = _find_binary("agy")
     if not bin_path:
         return None
@@ -508,7 +520,14 @@ def _call_agy(full_prompt: str, timeout: int = 120, *, fast: bool = False, extra
         dir_args = [a for d in dirs for a in ("--add-dir", str(d))]
         perms = claude_perms.agy_chat_args(uploads=dirs)
         prompt = claude_perms.safe_prompt(prompt)
-        if fast and not dir_args:
+        if model:
+            out = _run_cli(
+                [bin_path, "--mode=plan", "--output-format", "text", "--model", model, *perms, *dir_args, "-p", prompt],
+                timeout,
+            )
+            if out:
+                return out
+        elif fast and not dir_args:
             fast_model_args = ["--model", AGY_FAST_MODEL] if AGY_FAST_MODEL else []
             out = _run_cli(
                 [bin_path, "--mode=plan", "--output-format", "text", *fast_model_args, *perms, "--effort", "low", "-p", prompt],
@@ -1031,9 +1050,11 @@ def order_for(source: str, room: Any = "lee") -> list[str]:
     if source == "claude":
         return ["claude"]
     if source == "gemini":
+        # Free and Google One accounts lost Gemini CLI sign-in (moved to the Antigravity CLI),
+        # so the Antigravity CLI is the last way to answer without an API key.
         if _prefer_api() and _gemini_key():
-            return ["gemini_api", "gemini"]
-        return ["gemini", "gemini_api"]
+            return ["gemini_api", "gemini", "agy_gemini"]
+        return ["gemini", "gemini_api", "agy_gemini"]
     if source == "gpt":
         pref = os.environ.get("AI_OFFICE_GPT_AUTH", "").strip().lower()
         if not pref:
@@ -1318,6 +1339,11 @@ def generate_reply_with_files(
 
     dispatch = {
         "agy": lambda: _call_agy_for_item(item, system, user_prompt, full_prompt),
+        "agy_gemini": lambda: (
+            _call_agy(full_prompt, model=GEMINI_AGY_MODEL or None, extra_dirs=_item_session_attachment_dirs(item))
+            if _call_agy is _DEFAULT_CALL_AGY
+            else _call_agy(full_prompt)
+        ),
         "claude": lambda: _call_claude_for_item(item, system, user_prompt, full_prompt),
         "gemini": lambda: _call_gemini(full_prompt),
         "gemini_api": lambda: _call_gemini_api(system, user_prompt, image_paths=_collect_vision_images(item)) if _call_gemini_api is _DEFAULT_CALL_GEMINI_API else _call_gemini_api(system, user_prompt),

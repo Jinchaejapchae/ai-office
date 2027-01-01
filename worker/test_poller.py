@@ -388,7 +388,7 @@ def test_gemini_prefers_cli_by_default_and_supports_api_fallback_or_opt_in(monke
     monkeypatch.delenv("AI_OFFICE_PREFER_API", raising=False)
 
     # Default: free/subscription OAuth CLI first so billed API keys are not drained unexpectedly
-    assert responder.order_for("gemini") == ["gemini", "gemini_api"]
+    assert responder.order_for("gemini") == ["gemini", "gemini_api", "agy_gemini"]
 
     called = []
     monkeypatch.setattr(responder, "_call_gemini", lambda prompt: called.append("cli") or "from-cli")
@@ -408,12 +408,12 @@ def test_gemini_prefers_cli_by_default_and_supports_api_fallback_or_opt_in(monke
 
     # Explicit opt-in AI_OFFICE_PREFER_API=1 puts direct API first
     monkeypatch.setenv("AI_OFFICE_PREFER_API", "1")
-    assert responder.order_for("gemini") == ["gemini_api", "gemini"]
+    assert responder.order_for("gemini") == ["gemini_api", "gemini", "agy_gemini"]
 
     # Without any key, order remains CLI-first even with AI_OFFICE_PREFER_API=1
     key_file.unlink()
     monkeypatch.setattr(responder.shutil, "which", lambda _name: None)
-    assert responder.order_for("gemini") == ["gemini", "gemini_api"]
+    assert responder.order_for("gemini") == ["gemini", "gemini_api", "agy_gemini"]
 
 
 def test_gpt_supports_user_selectable_codex_and_openai_api(monkeypatch, tmp_path):
@@ -1293,3 +1293,22 @@ def test_gemini_spend_cap_marks_monthly_limit(monkeypatch, tmp_path):
     lim = usage_meter.snapshot()["gemini"]["limits"][0]
     assert lim["window"] == "monthly" and lim["used_percent"] == 100.0
     responder._GEMINI_SPEND_CAPPED.clear()
+
+
+def test_gemini_seat_answers_through_antigravity_with_helium(monkeypatch):
+    """Free Google accounts lost Gemini CLI sign-in; without an API key 제미나이 uses the agy CLI on Helium."""
+    captured = []
+    monkeypatch.setattr(responder, "_find_binary", lambda name: "/usr/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(responder, "_gemini_key", lambda: None)
+    monkeypatch.setattr(responder, "_run_cli", lambda cmd, timeout, stdin_text=None: captured.append(cmd) or "헬륨 답장")
+    monkeypatch.delenv("AI_OFFICE_RESPONDER_ORDER", raising=False)
+    item = {"id": "g1", "source": "gemini", "room": "lee", "message": "안녕", "answer_to": ["안녕"],
+            "answer_senders": ["web"], "must_answer": True}
+    backend, reply, _files = responder.generate_reply_with_files(item)
+    assert backend == "agy_gemini"
+    assert reply == "헬륨 답장"
+    assert captured and captured[0][captured[0].index("--model") + 1] == "gemini-helium"
+    # Antigravity itself still answers a full request with Neon.
+    captured.clear()
+    responder._call_agy("복잡한 요청", fast=False)
+    assert captured[0][captured[0].index("--model") + 1] == "gemini-4-neon"

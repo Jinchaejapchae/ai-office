@@ -729,6 +729,35 @@ def pop_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[s
         return entry
 
 
+def missing_repo_note(
+    joined_request: str,
+    repos: dict[str, Path],
+    *,
+    allow_code_room: bool,
+    forced: bool = False,
+) -> str:
+    """A coding request whose repo is not on this computer: say so instead of a card that never comes.
+
+    The poller may run on a server that has none of the owner's checkouts, so `[코딩분업] ai-office`
+    found nothing to connect and the assistants answered from an empty folder.
+    """
+    if not allow_code_room:
+        return ""
+    text = joined_request or ""
+    if not (forced or CODING_DIVISION_RE.search(text) or WORK_TRIGGER_RE.search(text)):
+        return ""
+    if NEW_PROJECT_TAG_RE.search(text):
+        return ""
+    names = ", ".join(f"`{n}`" for n in sorted(repos.keys())[:15]) or "(없음)"
+    home = str(Path.home())
+    return (
+        "\n\n---\n"
+        "⚠️ **저장소를 이 컴퓨터에서 찾지 못했어요.** 그래서 저장소를 연결하지 못했고 승인 카드도 만들지 않았어요.\n"
+        f"- 이 컴퓨터에서 찾은 저장소: {names}\n"
+        f"- 작업할 저장소를 `{home}` 아래에 `git clone` 해 두면 다음 요청부터 연결돼요."
+    )
+
+
 def _work_timeout_reply(agent_mention: str, repo_name: str, repo_path: Path, branch: str, timeout: int) -> str:
     """A code run that ran out of time: say so plainly instead of the generic failure notice."""
     minutes = max(1, round(timeout / 60))
@@ -1577,6 +1606,10 @@ def run_claude_linked(
         reply_text = reply_text + _approval_banner("Claude", banner_label)
     elif repo_name:
         reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
+    else:
+        missing = missing_repo_note(joined_request, repos, allow_code_room=allow_code_room, forced=forced_plan)
+        if missing:
+            reply_text = reply_text + missing
 
     return clean_reply_fn(reply_text)
 
@@ -1964,5 +1997,9 @@ def run_agy_linked(
         reply_text = reply_text + _approval_banner("Antigravity", banner_label)
     elif repo_name:
         reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
+    else:
+        missing = missing_repo_note(joined_request, repos, allow_code_room=allow_code_room, forced=forced_plan)
+        if missing:
+            reply_text = reply_text + missing
 
     return clean_reply_fn(reply_text)
