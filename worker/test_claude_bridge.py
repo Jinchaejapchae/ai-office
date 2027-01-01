@@ -1183,3 +1183,31 @@ def test_repo_work_lock_holds_across_separate_module_loads(tmp_path):
 
 def test_responder_reuses_one_bridge_module():
     assert responder._load_claude_bridge() is responder._load_claude_bridge()
+
+
+def test_coding_request_for_repo_not_on_this_computer_says_so(tmp_path):
+    repos_root = tmp_path / "repos"
+    _make_git_repo(repos_root, "claude-config")
+    (tmp_path / "c").mkdir()
+    (tmp_path / "a").mkdir()
+    fake_claude, _ = _make_fake_claude(tmp_path / "c", mode="normal")
+    fake_agy, _ = _make_fake_agy(tmp_path / "a", mode="normal")
+    text = "[코딩분업] ai-office\n@Claude @Antigravity 승인 흐름 봐줘"
+    for runner, fake, source in (
+        (bridge.run_claude_linked, fake_claude, "claude"),
+        (bridge.run_agy_linked, fake_agy, "antigravity"),
+    ):
+        item = {"id": f"x-{source}", "source": source, "room": "lee", "session_id": "s",
+                "is_owner_direct": False, "answer_senders": ["muse"], "answer_to": [text]}
+        out = runner(
+            str(fake), item, "SYS", "P", clean_reply_fn=responder._clean_reply,
+            search_roots=[repos_root], sessions_file=tmp_path / f"{source}.json",
+            pending_file=tmp_path / "p.json", chat_workdir=tmp_path / f"wd-{source}",
+        )
+        assert "저장소를 이 컴퓨터에서 찾지 못했어요" in out
+        assert "`claude-config`" in out
+        assert "로컬 작업 승인 대기" not in out
+    # Plain chat gets no warning.
+    assert bridge.missing_repo_note("오늘 날씨 어때", {}, allow_code_room=True) == ""
+    # A guest room never hears about the owner's repos.
+    assert bridge.missing_repo_note(text, {"claude-config": repos_root}, allow_code_room=False) == ""
