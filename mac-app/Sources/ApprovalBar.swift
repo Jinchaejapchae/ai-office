@@ -200,6 +200,36 @@ struct SessionMoveBarView: View {
     }
 }
 
+/// 다른 기기에서 켠 Coding이 이 맥에도 켜져 있음을 알린다.
+struct CodingSyncBarView: View {
+    @EnvironmentObject var store: OfficeStore
+
+    var body: some View {
+        if let device = store.codingTurnedOnElsewhere {
+            HStack(spacing: 10) {
+                Text("\(device)에서 Coding을 켰어요. 여기서 보내는 글도 작업 지시가 돼요")
+                    .font(.system(size: 13))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button("끄기") { store.setBridgeWorkMode(false) }
+                    .controlSize(.small)
+                Button {
+                    store.dismissCodingNotice()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("안내 닫기")
+                .accessibilityLabel("안내 닫기")
+            }
+            .modifier(ComposerNoticeStyle(tint: .accentColor))
+        }
+    }
+}
+
 private struct ComposerNoticeStyle: ViewModifier {
     let tint: Color
 
@@ -232,7 +262,7 @@ struct SessionMoveOffer {
 extension OfficeStore {
     private static let moveSeenKey = "ai_office_session_move_seen"
 
-    private static let deviceID: String = {
+    static let deviceID: String = {
         let key = "ai_office_device_id"
         if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty { return saved }
         let fresh = UUID().uuidString
@@ -244,8 +274,7 @@ extension OfficeStore {
         guard let remote = remoteSession, remote.device_id != Self.deviceID, remote.session_id != currentSessionID,
               remote.at != UserDefaults.standard.string(forKey: Self.moveSeenKey),
               let target = sessions.first(where: { $0.id == remote.session_id }) else { return nil }
-        let names = ["mac": "다른 맥", "iphone": "아이폰", "android": "안드로이드", "web": "웹앱"]
-        return SessionMoveOffer(sessionID: target.id, title: target.title, deviceName: names[remote.platform ?? ""] ?? "다른 기기")
+        return SessionMoveOffer(sessionID: target.id, title: target.title, deviceName: CodingSync.deviceName(remote.platform))
     }
 
     func dismissSessionMove() {
@@ -260,5 +289,78 @@ extension OfficeStore {
         selectSession(id)
         let body = ["id": currentSessionID, "device_id": Self.deviceID, "platform": "mac"]
         Task { _ = try? await relayPOSTJSON(path: "/api/chat/sessions/activate", body: body) }  // 알리지 못해도 이 맥에서는 그대로 쓴다
+    }
+}
+
+// MARK: - 기기 사이 Coding ON/OFF
+
+extension OfficeStore {
+    private static let codingSeenKey = "ai_office_coding_seen"
+    private static let codingOffKey = "ai_office_coding_off_pending"
+
+    /// 다른 기기에서 켰고 아직 닫지 않은 안내면 그 기기 이름
+    var codingTurnedOnElsewhere: String? {
+        guard bridgeWorkMode, let remote = codingRemote, remote.on, let device = remote.device_id, device != Self.deviceID,
+              remote.rev != UserDefaults.standard.object(forKey: Self.codingSeenKey) as? Int else { return nil }
+        return CodingSync.deviceName(remote.platform)
+    }
+
+    func dismissCodingNotice() {
+        UserDefaults.standard.set(codingRemote?.rev, forKey: Self.codingSeenKey)
+        objectWillChange.send()
+    }
+
+    func makeCodingSync() -> CodingSync {
+        let sync = CodingSync()
+        sync.current = { [weak self] in
+            guard let self else { return CodingMode(on: false) }
+            return CodingMode(
+                on: self.bridgeWorkMode, target: self.bridgeTargetMode.rawValue, repo: self.bridgeSelectedRepo,
+                new_project: self.bridgeIsNewProject, device_id: Self.deviceID, platform: "mac")
+        }
+        sync.apply = { [weak self] mode in self?.applyCodingMode(mode) }
+        sync.remoteChanged = { [weak self] in self?.codingRemote = $0 }
+        sync.notify = { [weak self] in self?.showBanner($0) }
+        sync.savedOff = { UserDefaults.standard.object(forKey: Self.codingOffKey) as? Int }
+        sync.saveOff = { UserDefaults.standard.set($0, forKey: Self.codingOffKey) }
+        sync.post = { [weak self] body in
+            guard let self else { throw CancellationError() }
+            let (data, http) = try await self.relayPOSTJSON(path: "/api/chat/coding-mode", body: body)
+            guard (200...299).contains(http.statusCode) else {
+                let detail = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["detail"] as? String
+                throw CodingSyncError(status: http.statusCode, detail: detail ?? "서버 오류 (HTTP \(http.statusCode))")
+            }
+            return try JSONDecoder().decode(CodingReply.self, from: data)
+        }
+        return sync
+    }
+
+    func receiveCodingMode(_ mode: CodingMode?) {
+        codingSync.receive(mode) { CodingMode(on: UserDefaults.standard.bool(forKey: Self.codingOnKey)) }
+        if !codingReady { codingReady = true }
+    }
+
+    /// 사용자가 이 맥에서 바꾼 것을 저장하고 다른 기기에 전한다.
+    func codingChanged() {
+        saveCodingMode()
+        codingSync.changed()
+    }
+
+    func applyCodingMode(_ mode: CodingMode) {
+        bridgeWorkMode = mode.on
+        if let target = mode.target.flatMap(CodingTargetMode.init(rawValue:)) { bridgeTargetMode = target }
+        if let repo = mode.repo, !repo.isEmpty {
+            bridgeSelectedRepo = repo
+            bridgeIsNewProject = mode.new_project ?? false
+        }
+        saveCodingMode()
+    }
+
+    private func saveCodingMode() {
+        let defaults = UserDefaults.standard
+        defaults.set(bridgeWorkMode, forKey: Self.codingOnKey)
+        defaults.set(bridgeTargetMode.rawValue, forKey: "ai_office_bridge_target")
+        defaults.set(bridgeSelectedRepo, forKey: "ai_office_bridge_repo")
+        defaults.set(bridgeIsNewProject, forKey: "ai_office_bridge_is_new_project")
     }
 }

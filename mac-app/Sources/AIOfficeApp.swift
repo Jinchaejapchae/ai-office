@@ -1198,6 +1198,7 @@ struct FeedResponse: Codable {
     let total_session_items: Int?
     let archived_sessions_count: Int?
     let active_session: RemoteSession?
+    let coding_mode: CodingMode?  // 예전 릴레이는 보내지 않는다
     let approvals: [Approval]?
 }
 
@@ -1652,7 +1653,12 @@ final class OfficeStore: ObservableObject {
     }
 
     // Code Bridge Quick Bar (기본 담당: 뮤즈 분업 · 새 프로젝트 자동 생성 지원)
-    @Published var bridgeWorkMode: Bool = UserDefaults.standard.bool(forKey: "ai_office_bridge_work_mode")
+    static let codingOnKey = "ai_office_bridge_work_mode"
+    /// 첫 피드를 받기 전에는 꺼진 것으로 본다. 그 뒤에는 서버에 적힌 이 방의 상태를 따른다.
+    @Published var bridgeWorkMode: Bool = false
+    @Published var codingRemote: CodingMode? = nil
+    @Published var codingReady: Bool = false
+    lazy var codingSync: CodingSync = makeCodingSync()
     @Published var bridgeTargetMode: CodingTargetMode = CodingTargetMode(
         rawValue: UserDefaults.standard.string(forKey: "ai_office_bridge_target") ?? "muse_team"
     ) ?? .museTeam
@@ -2623,20 +2629,20 @@ final class OfficeStore: ObservableObject {
     }
 
     func setBridgeWorkMode(_ workMode: Bool) {
+        guard codingReady else { return showBanner("서버에 연결한 뒤 바꿀 수 있습니다") }
         bridgeWorkMode = workMode
-        UserDefaults.standard.set(workMode, forKey: "ai_office_bridge_work_mode")
+        codingChanged()
     }
 
     func setBridgeTargetMode(_ target: CodingTargetMode) {
         bridgeTargetMode = target
-        UserDefaults.standard.set(target.rawValue, forKey: "ai_office_bridge_target")
+        codingChanged()
     }
 
     func selectExistingBridgeRepo(_ repo: String) {
         bridgeSelectedRepo = repo
         bridgeIsNewProject = false
-        UserDefaults.standard.set(repo, forKey: "ai_office_bridge_repo")
-        UserDefaults.standard.set(false, forKey: "ai_office_bridge_is_new_project")
+        codingChanged()
     }
 
     func commitNewProjectSelection() {
@@ -2650,8 +2656,7 @@ final class OfficeStore: ObservableObject {
         }
         bridgeSelectedRepo = clean
         bridgeIsNewProject = true
-        UserDefaults.standard.set(clean, forKey: "ai_office_bridge_repo")
-        UserDefaults.standard.set(true, forKey: "ai_office_bridge_is_new_project")
+        codingChanged()
         newProjectNameError = ""
         showNewProjectSheet = false
         showBanner("✨ 새 프로젝트 '\(clean)' 선택됨 — 지시 후 승인하시면 로컬 git 저장소가 자동 생성됩니다.")
@@ -2810,6 +2815,8 @@ final class OfficeStore: ObservableObject {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.keyFileURL.path)
             if self.apiKey != trimmed {
                 self.apiKey = trimmed
+                codingReady = false
+                codingSync.reset()
                 pruneFeedSnapshots()
                 loadedHTMLArtifacts = [:]
                 ackSentIDs = []
@@ -3238,6 +3245,7 @@ final class OfficeStore: ObservableObject {
                 self.localExecMode = parsedExec
                 UserDefaults.standard.set(parsedExec.rawValue, forKey: "ai_office_local_exec_mode")
             }
+            self.receiveCodingMode(decoded.coding_mode)
             if let effOwner = decoded.owner_name, !effOwner.isEmpty, self.ownerDisplayName != effOwner {
                 self.ownerDisplayName = effOwner
             }
@@ -5523,7 +5531,7 @@ struct SettingsPopoverView: View {
                     } else {
                         ForEach(store.localRepos, id: \.self) { repo in
                             Button {
-                                store.bridgeSelectedRepo = repo
+                                store.selectExistingBridgeRepo(repo)
                             } label: {
                                 if repo == store.bridgeSelectedRepo {
                                     Label(repo, systemImage: "checkmark")
@@ -6608,6 +6616,7 @@ struct ContentView: View {
             }
 
             SessionMoveBarView()
+            CodingSyncBarView()
             ApprovalBarView()
 
             if !store.statusBanner.isEmpty {
@@ -6717,6 +6726,7 @@ struct ContentView: View {
         }
         .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
         .fixedSize()
+        .disabled(!store.codingReady)
         .help("클릭해 코딩 ON/OFF · 담당 비서 · 저장소를 설정합니다")
     }
 
@@ -6726,7 +6736,8 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("코딩 모드")
                             .font(.system(size: 12.5, weight: .bold))
-                        Text(store.bridgeWorkMode ? "전송 시 코딩 모드로 자동 실행" : "꺼짐 · 일반 대화 모드")
+                        Text((store.bridgeWorkMode ? "전송 시 코딩 모드로 자동 실행" : "꺼짐 · 일반 대화 모드")
+                            + (store.codingRemote != nil ? "\n내 기기 모두에 적용돼요" : ""))
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                     }
