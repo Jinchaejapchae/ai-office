@@ -50,6 +50,11 @@ PUBLISH = "🚀 **PR 올리기 대기** (`watchlist` · `ai-office/x`)\n"
 MERGE = "🔀 **PR 머지 대기** (`watchlist` · `ai-office/x`)\n"
 
 
+def numbered(text: str, number: str) -> str:
+    """워커가 번호를 붙인 카드(worker/approval_ids.py banner_head)."""
+    return text.replace("` · ", f"` · 작업 번호 `#{number}` · ", 1)
+
+
 def build_driver(folder: Path) -> Path:
     driver, binary = folder / "Driver.swift", folder / "driver"
     driver.write_text(DRIVER, encoding="utf-8")
@@ -104,6 +109,31 @@ CASES = {
         {"card": "unclear|", "local": "unclear|"},
     ),
     "옛 대화를 다 보기 전": (case(card(LOCAL, 1000), complete=False), {"card": "checking|"}),
+    "번호가 맞는 승인": (
+        case(card(numbered(REPO, "k7q2m"), 1000), say("@Claude 승인 #K7Q2M", T), turn("끝냈어요", T)), {"card": "done|승인"}),
+    "번호가 다른 승인": (
+        case(card(numbered(REPO, "k7q2m"), 1000), say("@Claude 승인 #aaaaa", T), turn("실행하지 않았어요", T)), {"card": "waiting|"}),
+    "번호 없는 카드에 번호로 한 답": (
+        case(card(REPO, 1000), say("@Claude 승인 #aaaaa", T), turn("실행하지 않았어요", T)), {"card": "waiting|"}),
+    "번호 카드에 번호 없이 한 답": (
+        case(card(numbered(REPO, "k7q2m"), 1000), say("@Claude 승인", T), turn("끝냈어요", T)), {"card": "done|승인"}),
+    "번호가 있으면 둘 다 누를 수 있음": (
+        case(card(numbered(REPO, "k7q2m"), 1000), card(numbered(LOCAL, "aaaaa"), 2000, "local"),
+             say("@Claude 승인 #aaaaa", T), turn("끝냈어요", T)),
+        {"card": "waiting|", "local": "done|승인"}),
+    "둘 다 번호가 있고 번호 없이 승인": (
+        case(card(numbered(REPO, "k7q2m"), 1000), card(numbered(LOCAL, "aaaaa"), 2000, "local"),
+             say("@Claude 승인", T), turn("끝냈어요", T)),
+        {"card": "done|승인", "local": "waiting|"}),
+    "한쪽을 처리하는 동안 다른 쪽은 잠금": (
+        case(card(numbered(REPO, "k7q2m"), 1000), card(numbered(LOCAL, "aaaaa"), 2000, "local"),
+             say("@Claude 승인 #k7q2m", T), turn("", T)),
+        {"card": "sent|승인", "local": "busy|"}),
+    "반대쪽도 잠금": (
+        case(card(numbered(REPO, "k7q2m"), 1000), card(numbered(LOCAL, "aaaaa"), 2000, "local"),
+             say("@Claude 승인 #aaaaa", T), turn("", T)),
+        {"card": "busy|", "local": "sent|승인"}),
+    "번호가 있으면 옛 대화를 기다리지 않음": (case(card(numbered(LOCAL, "aaaaa"), 1000), complete=False), {"card": "waiting|"}),
     "방금 누름": (case(card(REPO, 1000), now=T + 14_999, presses=PRESS), {"card": "sent|승인 · 바로 실행"}),
     "누른 답이 끝내 안 보임": (case(card(REPO, 1000), now=T + 15_000, presses=PRESS), {"card": "waiting|"}),
 }

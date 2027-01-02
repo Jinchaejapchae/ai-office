@@ -93,7 +93,7 @@ extension OfficeStore {
         let feedMs = (items.map { Self.approvalMessage($0).createdMs }.max() ?? 0) + 1
         let ok = await sendQuickBridgeAction(
             agentSource: view.source,
-            command: accept ? action.okCommand : action.noCommand,
+            command: view.banner.command(accept: accept),
             bannerText: "\(who) \(accept ? action.okLabel : action.noLabel) 요청을 보냈습니다"
         )
         guard ok, run == approvalHistoryRun else { return }
@@ -192,6 +192,7 @@ struct BridgeActionRowView: View {
         guard let view else { return "더 새 승인 요청이 아래에 있어요" }
         switch view.kind {
         case .waiting: return ""
+        case .busy: return "이 비서가 앞선 답을 처리하고 있어요. 끝나면 버튼이 나와요"
         case .blocked: return "먼저 이 비서의 코딩 작업 요청에 답해 주세요"
         case .checking: return "이전 대화를 다 확인한 뒤에 버튼이 나와요"
         case .unclear: return ApprovalRules.unclearText

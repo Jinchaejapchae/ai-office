@@ -61,7 +61,12 @@ enum ApprovalAction: String {
 struct ApprovalBanner: Equatable {
     let action: ApprovalAction
     let scope: String
+    /// 카드의 작업 번호. 버튼이 이 번호를 함께 보내고, 워커는 번호가 다른 답을 실행하지 않는다. 옛 카드에는 없다.
+    var taskID: String = ""
     var isLocalTask: Bool { scope == "격리 작업 폴더" }
+    func command(accept: Bool) -> String {
+        (accept ? action.okCommand : action.noCommand) + (taskID.isEmpty ? "" : " #\(taskID)")
+    }
 }
 
 enum ApprovalKind: String {
@@ -69,6 +74,7 @@ enum ApprovalKind: String {
     case sent      // 답을 전달하는 중
     case done      // 워커가 답을 받음
     case blocked   // 같은 비서의 코딩 작업이 먼저 답을 받는다
+    case busy      // 같은 비서가 앞선 답을 처리하는 중
     case checking  // 옛 대화를 다 확인하기 전
     case unclear   // 앞선 답이 전달됐는지 알 수 없다
 }
@@ -106,7 +112,26 @@ enum ApprovalRules {
     }
 
     // 워커가 붙이는 안내 줄(**로컬 작업 승인 대기** (`저장소`…)만 카드로 본다. 설명 글에 같은 말이 나와도 카드가 아니다.
-    private static let bannerRe = regex(#"\*\*(로컬 작업 승인 대기|PR 올리기 대기|PR 머지 대기)\*\*\s*\(`([^`]+)`"#, ignoreCase: false)
+    private static let bannerRe = regex(#"\*\*(로컬 작업 승인 대기|PR 올리기 대기|PR 머지 대기)\*\*\s*\(`([^`]+)`(?: · 작업 번호 `#([2-9a-hjkmnp-z]{5})`)?"#, ignoreCase: false)
+
+    private static let numberRe = regex(#"^([\s\S]*)#([2-9a-hjkmnp-z]{5})$"#)
+    private static let answerEndRe = regex(#"[\s)\]`*!.~?]+$"#)
+    private static let openEndRe = regex(#"[\s(\[`*]+$"#)
+    private static let labelEndRe = regex("(?:작업 ?)?번호$")
+
+    /// "승인 #k7q2m" → ("승인", "k7q2m"). 워커의 approval_ids.py split_id와 같아야 한다.
+    static func splitTaskID(_ text: String) -> (words: String, taskID: String) {
+        func cut(_ re: NSRegularExpression, _ s: String) -> String {
+            re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard body.utf16.count <= 120, body.contains("#") else { return (body, "") }
+        let core = cut(answerEndRe, body)
+        guard let m = numberRe.firstMatch(in: core, range: NSRange(core.startIndex..., in: core)) else { return (body, "") }
+        let ns = core as NSString
+        let words = cut(openEndRe, cut(labelEndRe, cut(openEndRe, ns.substring(with: m.range(at: 1)))))
+        return words.isEmpty ? (body, "") : (words, ns.substring(with: m.range(at: 2)).lowercased())
+    }
 
     // 아래 말 목록은 claude_bridge.py의 *_REPLY_RE, local_task_runner.py의 APPROVAL_RE·CANCEL_RE와 같아야 한다.
     private static let cancelWords = #"취소(?:해|해줘|합니다)?|아니|아니요|중단(?:해)?|안\s*할게|하지\s*마|그만|cancel|no|n|stop|abort"#
@@ -145,7 +170,10 @@ enum ApprovalRules {
         let ns = text as NSString
         guard let m = bannerRe.matches(in: text, range: NSRange(location: 0, length: ns.length)).last,
               let action = ApprovalAction(rawValue: ns.substring(with: m.range(at: 1))) else { return nil }
-        return ApprovalBanner(action: action, scope: ns.substring(with: m.range(at: 2)))
+        let number = m.range(at: 3)
+        return ApprovalBanner(
+            action: action, scope: ns.substring(with: m.range(at: 2)),
+            taskID: number.location == NSNotFound ? "" : ns.substring(with: number))
     }
 
     private struct Slot: Hashable {
@@ -186,13 +214,14 @@ enum ApprovalRules {
         var view = ApprovalView(itemID: card.item.id, source: src, banner: card.banner, kind: .waiting)
         for it in owner {
             let text = trimmed(it.message)
-            let answer = trimmed(leadRe.stringByReplacingMatches(
+            let (answer, taskID) = splitTaskID(leadRe.stringByReplacingMatches(
                 in: text, range: NSRange(text.startIndex..., in: text), withTemplate: ""))
+            if !taskID.isEmpty && taskID != card.banner.taskID { continue } // 다른 카드에 한 답
             if !matches(re, answer) || it.hasExtras { continue }
             let at = it.createdMs
             if let p = press, at >= p.feedMs { press = nil }
-            // 그때 코딩 작업이 기다리고 있었다면 그 답은 코딩 작업의 것이다.
-            if card.banner.isLocalTask && repoWaiting(src, at, items, cards, presses, nowMs: nowMs) { continue }
+            // 그때 코딩 작업이 기다리고 있었다면 번호 없는 답은 코딩 작업의 것이다.
+            if card.banner.isLocalTask && taskID.isEmpty && repoWaiting(src, at, items, cards, presses, nowMs: nowMs) { continue }
             // 차례가 없으면 앞선 차례에 합쳐져 승인으로 인정되지 않은 것이다.
             guard let turn = freshTurn(it) else { view.kind = .waiting; view.label = ""; view.unsure = true; continue }
             let reply = trimmed(turn.reply)
@@ -238,21 +267,26 @@ enum ApprovalRules {
         for card in all { latest[card.slot] = card }
         var states = latest.mapValues { state($0, items, all, presses, nowMs: nowMs) }
         // 코딩 작업이 기다리는 동안 짧은 답은 코딩 작업이 먼저 받으므로 같은 비서의 격리 폴더 카드는 잠근다.
+        // 번호가 있는 카드는 섞이지 않으므로 잠그지 않는다.
         for source in ["claude", "antigravity"] {
             let local = Slot(source: source, local: true), repo = Slot(source: source, local: false)
-            guard states[local]?.kind == .waiting else { continue }
+            guard let localView = states[local], localView.kind == .waiting else { continue }
+            let numbered = !localView.banner.taskID.isEmpty
             guard let repoView = states[repo] else {
-                if !historyComplete { states[local]?.kind = .checking }
+                if !historyComplete && !numbered { states[local]?.kind = .checking }
                 continue
             }
             if repoView.kind == .done { continue }
-            states[local]?.kind = .blocked
+            if !numbered { states[local]?.kind = .blocked }
             // 코딩 작업이 이미 처리됐을지도 모르면 그 버튼이 격리 폴더 작업을 승인해 버릴 수 있어 둘 다 잠근다.
             if repoView.kind == .waiting && repoView.unsure {
-                states[repo]?.kind = .unclear
-                states[local]?.kind = .unclear
+                if repoView.banner.taskID.isEmpty { states[repo]?.kind = .unclear }
+                if !numbered { states[local]?.kind = .unclear }
             }
         }
+        // 비서가 앞선 답을 처리하는 동안 또 누르면 두 답이 한 덩어리로 전달돼 둘 다 놓친다. 끝날 때까지 다른 카드를 잠근다.
+        let busy = Set(states.values.filter { $0.kind == .sent }.map(\.source))
+        for (slot, view) in states where view.kind == .waiting && busy.contains(slot.source) { states[slot]?.kind = .busy }
         let order = Dictionary(items.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { $1 })
         return states.values.sorted { (order[$0.itemID] ?? 0) < (order[$1.itemID] ?? 0) }
     }
