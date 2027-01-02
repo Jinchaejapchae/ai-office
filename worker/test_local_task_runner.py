@@ -151,6 +151,7 @@ def test_poller_uploads_output_files_and_attaches_to_reply(monkeypatch, tmp_path
         ],
     )
     monkeypatch.setattr(poller, "run_handler_with_files", lambda cmd, item: ("완성했어요!", [out_file]))
+    monkeypatch.setattr(poller, "waiting_cards", lambda item, source: [])
     monkeypatch.setattr(
         poller,
         "upload_attachment",
@@ -159,7 +160,7 @@ def test_poller_uploads_output_files_and_attaches_to_reply(monkeypatch, tmp_path
     monkeypatch.setattr(
         poller,
         "post_reply",
-        lambda u, k, iid, reply, attachments=None: posted.append((iid, reply, attachments)) or {"ok": True},
+        lambda u, k, iid, reply, attachments=None, waiting=None: posted.append((iid, reply, attachments, waiting)) or {"ok": True},
     )
 
     res = poller.process_once(
@@ -173,7 +174,7 @@ def test_poller_uploads_output_files_and_attaches_to_reply(monkeypatch, tmp_path
     )
     assert res["items"] == [{"id": "it1", "action": "replied"}]
     assert uploaded == [("result.mp4", "guestroom")]
-    assert posted == [("it1", "완성했어요!", ["att-999"])]
+    assert posted == [("it1", "완성했어요!", ["att-999"], [])]
 
 
 @pytest.mark.parametrize("flags, extra, shared", [(["--auto-room-keys"], {}, True), ([], {"wife": "k"}, True), ([], {}, False)])

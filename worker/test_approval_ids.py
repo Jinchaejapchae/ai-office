@@ -14,6 +14,7 @@ import approval_ids  # noqa: E402
 import auto_responder  # noqa: E402
 import claude_bridge as bridge  # noqa: E402
 import local_task_runner as runner  # noqa: E402
+import poller  # noqa: E402
 
 # APPROVAL_BANNER_RE in the web app, which the Mac app copies.
 CLIENT_RE = re.compile(r"\*\*(로컬 작업 승인 대기|PR 올리기 대기|PR 머지 대기)\*\*\s*\(`([^`]+)`")
@@ -267,3 +268,44 @@ def test_a_huge_diff_keeps_the_card(tmp_path, monkeypatch):
         branch="ai-office/x", summary_hint="s", reply_text="답" * 16_000, pending_file=tmp_path / "p.json",
         clean_reply_fn=auto_responder._clean_reply)
     assert CLIENT_RE.search(out) and len(out) <= auto_responder.MAX_REPLY_CHARS
+
+
+def test_reply_carries_every_waiting_card(two_cards, monkeypatch):
+    monkeypatch.setattr(poller, "_get_builtin_responder", lambda: auto_responder)
+    sent: list[dict] = []
+    monkeypatch.setattr(poller, "_request_json", lambda _m, _u, _k, payload: sent.append(payload) or {"ok": True})
+    item = _item("안녕")
+    assert poller.waiting_cards(item, "claude") == []
+    assert poller.waiting_cards(item, "gemini") is None  # never has cards, so says nothing
+    for kind in ("work", "publish", "merge"):
+        work, task = two_cards(kind)
+        assert poller.waiting_cards(item, "claude") == [
+            {"id": work, "action": kind, "scope": "Repo", "local": False},
+            {"id": task, "action": "work", "scope": "격리 작업 폴더", "local": True},
+        ]
+    assert poller.waiting_cards({**item, "session_id": "s2"}, "claude") == []
+    assert poller.waiting_cards(item, "antigravity") == []
+    poller.post_reply("https://r", "k", "m1", "답", waiting=[])
+    poller.post_reply("https://r", "k", "m1", "답")
+    assert sent == [{"id": "m1", "reply": "답", "waiting": []}, {"id": "m1", "reply": "답"}]
+
+
+def test_reported_scope_matches_the_card_and_never_blocks_the_reply(tmp_path, monkeypatch):
+    f = tmp_path / "w.json"
+    bridge.save_pending_work(
+        "lee:s1:claude", {"kind": "work", "repo_name": "my-app", "create_if_missing": True}, pending_file=f)
+    get = bridge.get_pending_work
+    monkeypatch.setattr(bridge, "get_pending_work", lambda k: get(k, pending_file=f))
+    assert bridge.waiting_card(_item("x"), "claude")["scope"] == "my-app · 새 프로젝트"
+
+    class Long:
+        waiting_cards = staticmethod(lambda _i, _s: [{"id": "k7q2m", "action": "work", "scope": "가" * 300, "local": False}])
+
+    monkeypatch.setattr(poller, "_get_builtin_responder", lambda: Long)
+    assert len(poller.waiting_cards(_item("x"), "claude")[0]["scope"]) == 200
+
+    def broken():
+        raise RuntimeError("no responder")
+
+    monkeypatch.setattr(poller, "_get_builtin_responder", broken)
+    assert poller.waiting_cards(_item("x"), "claude") is None

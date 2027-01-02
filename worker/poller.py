@@ -496,15 +496,23 @@ def post_reply(
     item_id: str,
     reply: str,
     attachments: list[str] | None = None,
+    waiting: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"id": item_id, "reply": reply}
     if attachments:
         payload["attachments"] = attachments
+    if waiting is not None:
+        payload["waiting"] = waiting
     return _request_json("POST", f"{relay_url}/api/chat/reply", api_key, payload)
 
 
-def post_pass(relay_url: str, api_key: str, item_id: str) -> dict[str, Any]:
-    return _request_json("POST", f"{relay_url}/api/chat/reply", api_key, {"id": item_id, "pass": True})
+def post_pass(
+    relay_url: str, api_key: str, item_id: str, waiting: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"id": item_id, "pass": True}
+    if waiting is not None:
+        payload["waiting"] = waiting
+    return _request_json("POST", f"{relay_url}/api/chat/reply", api_key, payload)
 
 
 def claim_turn(relay_url: str, source: str, api_key: str, meeting_id: str) -> int:
@@ -786,6 +794,18 @@ def default_auto_reply_cmd() -> str:
     return IN_PROCESS_AUTO_REPLY
 
 
+def waiting_cards(item: dict[str, Any], source: str) -> list[dict[str, Any]] | None:
+    """Tasks waiting for approval, sent along with a reply so the apps need not read them out of its text."""
+    try:
+        cards = _get_builtin_responder().waiting_cards(item, source)
+    except Exception as exc:  # noqa: BLE001 - the reply matters more
+        print(f"[ai-office] {source} waiting cards: {exc}", file=sys.stderr)
+        return None
+    room = str(item.get("room") or "").strip()
+    # The relay ignores a list with a longer scope.
+    return cards and [{**card, "scope": private_email.mask_text(card["scope"], room)[:200]} for card in cards]
+
+
 def process_once(
     relay_url: str,
     source: str,
@@ -808,6 +828,9 @@ def process_once(
     drafts = load_drafts(state_file)
     handled: list[dict[str, Any]] = []
 
+    def cards_now(item: dict[str, Any]) -> list[dict[str, Any]] | None:
+        return waiting_cards(item, source) if handler_cmd == IN_PROCESS_AUTO_REPLY else None
+
     def finish(
         item: dict[str, Any],
         action: str,
@@ -826,10 +849,11 @@ def process_once(
                 att_id = upload_attachment(relay_url, api_key, fpath, room=item_room_name)
                 if att_id:
                     att_ids.append(att_id)
-            if att_ids:
-                post_reply(relay_url, api_key, item_id, reply, attachments=att_ids)
-            else:
-                post_reply(relay_url, api_key, item_id, reply)
+            extra: dict[str, Any] = {"attachments": att_ids} if att_ids else {}
+            waiting = cards_now(item)
+            if waiting is not None:
+                extra["waiting"] = waiting
+            post_reply(relay_url, api_key, item_id, reply, **extra)
         if drafts.pop(item_id, None):
             _update_draft(item_id, None, state_file)
         replied_ids.append(item_id)
@@ -944,6 +968,13 @@ def process_once(
             replied_ids.append(item_id)
             _record_replied_id(item_id, state_file)
             handled.append({"id": item_id, "action": "cancelled"})
+            # A stopped job sends no reply, but the card that started it is used up.
+            waiting = cards_now(item)
+            if waiting is not None:
+                try:
+                    post_pass(relay_url, api_key, item_id, waiting=waiting)
+                except RuntimeError as exc:
+                    print(f"[ai-office] {source} {item_id}: {exc}", file=sys.stderr)
         except RuntimeError as exc:
             # Leave it pending: the next run tries again, and the other items still get their turn.
             print(f"[ai-office] {source} {item_id}: {exc}", file=sys.stderr)

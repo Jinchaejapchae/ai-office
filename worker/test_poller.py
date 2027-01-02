@@ -1312,3 +1312,17 @@ def test_gemini_seat_answers_through_antigravity_with_helium(monkeypatch):
     captured.clear()
     responder._call_agy("복잡한 요청", fast=False)
     assert captured[0][captured[0].index("--model") + 1] == "gemini-4-neon"
+
+
+@pytest.mark.parametrize("reply_error", [(), ("a",)])
+def test_stopped_job_still_reports_which_cards_wait(monkeypatch, tmp_path, reply_error):
+    """Approving takes the card before the job runs, so a stop must not leave it shown as waiting."""
+    def stopped(_cmd, _item):
+        raise poller.cli_run.Cancelled()
+
+    monkeypatch.setattr(poller, "run_handler_with_files", stopped)
+    monkeypatch.setattr(poller, "waiting_cards", lambda _item, _source: [])
+    relay = FakeRelay([{"id": "a", "source": "claude", "message": "@클로드 승인 #k7q2m", "mentioned": ["claude"],
+                        "mode": "free", "meeting_id": None}], reply_error=reply_error)
+    assert poll(monkeypatch, tmp_path, relay, handler=poller.IN_PROCESS_AUTO_REPLY) == ["cancelled"]
+    assert relay.posts == ([] if reply_error else [{"id": "a", "pass": True, "waiting": []}])

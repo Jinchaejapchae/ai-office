@@ -755,6 +755,24 @@ def pop_pending_work(
         return entry
 
 
+def waiting_card(item: dict[str, Any], agent: str) -> dict[str, Any] | None:
+    """The card this room and session still waits on, in the form the relay shows to the apps."""
+    record = get_pending_work(pending_work_key(item, agent))
+    task_id = approval_ids.record_id(record)
+    if not record or not task_id:
+        return None
+    return {
+        "id": task_id,
+        "action": str(record.get("kind") or "work"),
+        "scope": _card_scope(str(record.get("repo_name") or ""), bool(record.get("create_if_missing"))),
+        "local": False,
+    }
+
+
+def _card_scope(repo_name: str, is_new: bool) -> str:
+    return f"{repo_name} · 새 프로젝트" if is_new else repo_name
+
+
 def missing_repo_note(
     joined_request: str,
     repos: dict[str, Path],
@@ -1786,8 +1804,8 @@ def _run_linked(
             },
             pending_file=pending_file,
         )
-        banner_label = f"{target.name} · 새 프로젝트" if target.is_new else target.name
-        return _with_card(reply_text, _approval_banner(cli.mention, banner_label, task_id), clean_reply_fn)
+        scope_label = _card_scope(target.name, target.is_new)
+        return _with_card(reply_text, _approval_banner(cli.mention, scope_label, task_id), clean_reply_fn)
     if target:
         reply_text = f"{reply_text}\n\n_(코드 연결: `{target.name}` · 대화 맥락 자동 유지)_"
     else:
