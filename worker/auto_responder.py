@@ -44,6 +44,7 @@ from typing import Any
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import approval_ids  # noqa: E402
 import attachment_text  # noqa: E402
 import claude_perms  # noqa: E402
 import cli_run  # noqa: E402
@@ -1246,6 +1247,26 @@ def _has_repo_bridge_priority(source: str, item: dict[str, Any]) -> bool:
     return False
 
 
+def _answers_local_card(source: str, item: dict[str, Any]) -> bool:
+    """True when the 작업 번호 in the answer is that of the waiting file task.
+
+    A repo task of the same assistant goes first otherwise, so without this the numbered answer to
+    the file task would be refused there. Answers without a number keep going to the repo task,
+    which is what the apps expect: they lock the file card while a repo card waits.
+    """
+    runner = _load_local_task_runner()
+    if runner is None:
+        return False
+    try:
+        texts = item.get("answer_to") or [str(item.get("message") or "")]
+        reply_id = runner.reply_task_id("\n".join(str(t) for t in texts if t))
+        if not reply_id:
+            return False
+        return reply_id == approval_ids.record_id(runner.get_pending_task(runner._pending_key(item, source)))
+    except Exception:  # noqa: BLE001 - both handlers still check the number themselves
+        return False
+
+
 _CODING_HANDOFF_MENTION_RE = re.compile(r"@(?:Claude|클로드|Antigravity|안티그래비티|안티|전체|all)", re.IGNORECASE)
 
 
@@ -1295,6 +1316,16 @@ def generate_reply_with_files(
     order: list[str] | None = None,
 ) -> tuple[str, str, list[Path]]:
     """Generate a reply plus any local deliverable files to attach. Returns (backend, text, files)."""
+    approval_ids.begin_reply()
+    backend, text, files = _generate_reply_with_files(item, order)
+    # The apps show approval buttons for a banner line, so only the worker's own line may look like one.
+    return backend, approval_ids.strip_foreign_banners(text), files
+
+
+def _generate_reply_with_files(
+    item: dict[str, Any],
+    order: list[str] | None = None,
+) -> tuple[str, str, list[Path]]:
     source = str(item.get("source") or "").strip().lower()
     if source not in PERSONAS:
         source = "antigravity"
@@ -1303,7 +1334,9 @@ def generate_reply_with_files(
         (source == "antigravity" and _call_agy is _DEFAULT_CALL_AGY)
         or (source == "claude" and _call_claude is _DEFAULT_CALL_CLAUDE)
     )
-    if order is None and unmocked_cli and not _has_repo_bridge_priority(source, item):
+    if order is None and unmocked_cli and (
+        _answers_local_card(source, item) or not _has_repo_bridge_priority(source, item)
+    ):
         runner = _load_local_task_runner()
         if runner is not None:
             bin_name = "agy" if source == "antigravity" else "claude"

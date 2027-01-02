@@ -48,6 +48,7 @@ except ImportError:  # Windows: thread lock only
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import approval_ids  # noqa: E402
 import cli_run  # noqa: E402
 import usage_meter  # noqa: E402
 from claude_perms import SENSITIVE_READ_DENY_RULES, agy_chat_args, chat_permission_args, isolated_attachments, safe_prompt  # noqa: E402
@@ -172,6 +173,11 @@ MERGE_REPLY_RE = re.compile(
 KEEP_LOCAL_REPLY_RE = re.compile(
     r"^(?:유지(?:해|해줘)?|로컬\s*유지|나중에|닫기|그냥\s*둬|놔둬|keep|later)[!.~?\s]*$",
     re.IGNORECASE,
+)
+
+_ANSWER_RES = (
+    APPROVAL_REPLY_RE, CANCEL_REPLY_RE, PUBLISH_REPLY_RE,
+    PUBLISH_AND_MERGE_REPLY_RE, MERGE_REPLY_RE, KEEP_LOCAL_REPLY_RE,
 )
 
 APPROVAL_PLAN_APPENDIX = (
@@ -622,28 +628,38 @@ def _strip_leading_mentions(text: str) -> str:
     return LEADING_MENTION_RE.sub("", (text or "").strip()).strip()
 
 
+def _control_body(text: str) -> str:
+    """The answer word itself: no leading mentions, no `#작업번호` at the end."""
+    return approval_ids.parse_answer(_strip_leading_mentions(text), _ANSWER_RES)[0]
+
+
+def reply_task_id(text: str) -> str:
+    """The 작업 번호 in an answer such as `@Claude 승인 #k7q2m`. "" when it is not such an answer."""
+    return approval_ids.parse_answer(_strip_leading_mentions(text), _ANSWER_RES)[1]
+
+
 def is_approval_reply(text: str) -> bool:
-    body = _strip_leading_mentions(text)
+    body = _control_body(text)
     return bool(body and APPROVAL_REPLY_RE.match(body))
 
 
 def is_cancel_reply(text: str) -> bool:
-    body = _strip_leading_mentions(text)
+    body = _control_body(text)
     return bool(body and CANCEL_REPLY_RE.match(body))
 
 
 def is_publish_reply(text: str) -> bool:
-    body = _strip_leading_mentions(text)
+    body = _control_body(text)
     return bool(body and PUBLISH_REPLY_RE.match(body))
 
 
 def is_publish_and_merge_reply(text: str) -> bool:
-    body = _strip_leading_mentions(text)
+    body = _control_body(text)
     return bool(body and PUBLISH_AND_MERGE_REPLY_RE.match(body))
 
 
 def is_merge_reply(text: str) -> bool:
-    body = _strip_leading_mentions(text)
+    body = _control_body(text)
     return bool(body and MERGE_REPLY_RE.match(body))
 
 
@@ -654,6 +670,8 @@ CARD_BUTTON_REPLY_RE = re.compile(r"^(?:승인(?:해|해줘|합니다|할게)?|�
 
 def no_pending_card_reply(text: str) -> str | None:
     """A card button pressed when nothing waits any more: say so instead of chatting about it."""
+    if task_id := reply_task_id(text):
+        return approval_ids.stale_reply(task_id)
     body = _strip_leading_mentions(text).strip()
     if body and CARD_BUTTON_REPLY_RE.match(body):
         return (
@@ -665,7 +683,7 @@ def no_pending_card_reply(text: str) -> str | None:
 
 
 def is_keep_local_reply(text: str) -> bool:
-    body = _strip_leading_mentions(text)
+    body = _control_body(text)
     return bool(body and KEEP_LOCAL_REPLY_RE.match(body))
 
 
@@ -714,16 +732,24 @@ def get_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[s
         return _read_pending_unlocked(pending_file).get(key)
 
 
-def save_pending_work(key: str, record: dict[str, Any], pending_file: Path = PENDING_WORK_FILE) -> None:
+def save_pending_work(key: str, record: dict[str, Any], pending_file: Path = PENDING_WORK_FILE) -> str:
+    """Keep the record as the one waiting card and return its new 작업 번호."""
+    task_id = approval_ids.new_id()
     with _PENDING_LOCK, _file_lock(pending_file.with_suffix(".lock")):
         data = _read_pending_unlocked(pending_file)
-        data[key] = {**record, "created_ts": _dt.datetime.now(_dt.timezone.utc).timestamp()}
+        data[key] = {**record, "task_id": task_id, "created_ts": _dt.datetime.now(_dt.timezone.utc).timestamp()}
         _write_pending_unlocked(data, pending_file)
+    return task_id
 
 
-def pop_pending_work(key: str, pending_file: Path = PENDING_WORK_FILE) -> dict[str, Any] | None:
+def pop_pending_work(
+    key: str, pending_file: Path = PENDING_WORK_FILE, expected: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Take the waiting record. With `expected`, only if it is still that same card."""
     with _PENDING_LOCK, _file_lock(pending_file.with_suffix(".lock")):
         data = _read_pending_unlocked(pending_file)
+        if expected is not None and approval_ids.record_id(data.get(key)) != approval_ids.record_id(expected):
+            return None
         entry = data.pop(key, None)
         _write_pending_unlocked(data, pending_file)
         return entry
@@ -778,25 +804,40 @@ def _work_timeout_reply(agent_mention: str, repo_name: str, repo_path: Path, bra
     return "\n".join(lines)
 
 
-def _approval_banner(agent_mention: str, repo_name: str) -> str:
+def _with_card(reply_text: str, tail: str, clean_reply_fn) -> str:
+    """Reply plus card. A long reply is shortened, never the card: without it nothing can be pressed."""
+    full = clean_reply_fn(reply_text + tail)
+    if tail.strip() in full or full == "__PASS__":
+        return full
+    cut = clean_reply_fn(reply_text)[: max(0, len(full) - len(tail) - 100)].rstrip()
+    fence = "\n```" if cut.count("```") % 2 else ""
+    return clean_reply_fn(f"{cut}{fence}\n…(길어서 줄임){tail}")
+
+
+def _approval_banner(agent_mention: str, repo_name: str, task_id: str) -> str:
+    head = approval_ids.banner_head(
+        "로컬 작업 승인 대기", repo_name, task_id, " · `ai-office/*` 전용 브랜치 · `push` 안 함"
+    )
     return (
         f"\n\n---\n"
-        f"⚡ **로컬 작업 승인 대기** (`{repo_name}` · `ai-office/*` 전용 브랜치 · `push` 안 함)\n"
+        f"⚡ {head}\n"
         f"진행할까요? **`@{agent_mention} 승인`** 이라고 답하시거나 아래 **승인 · 바로 실행** 버튼을 눌러 주세요."
     )
 
 
-def _publish_banner(agent_mention: str, repo_name: str, branch: str) -> str:
+def _publish_banner(agent_mention: str, repo_name: str, branch: str, task_id: str) -> str:
+    head = approval_ids.banner_head("PR 올리기 대기", repo_name, task_id, f" · `{branch}`")
     return (
-        f"🚀 **PR 올리기 대기** (`{repo_name}` · `{branch}`)\n"
+        f"🚀 {head}\n"
         f"이대로 커밋·푸시하고 PR을 올릴까요? 아래 **PR 올리기** 버튼이나 **`@{agent_mention} 올려`**로 바로 진행할 수 있어요."
     )
 
 
-def _merge_banner(agent_mention: str, repo_name: str, branch: str) -> str:
+def _merge_banner(agent_mention: str, repo_name: str, branch: str, task_id: str) -> str:
+    head = approval_ids.banner_head("PR 머지 대기", repo_name, task_id, f" · `{branch}`")
     return (
         f"\n\n---\n"
-        f"🔀 **PR 머지 대기** (`{repo_name}` · `{branch}`)\n"
+        f"🔀 {head}\n"
         f"바로 `main`에 머지할까요? 아래 **PR 머지** 버튼이나 **`@{agent_mention} 머지`**를 눌러 주세요."
     )
 
@@ -1187,9 +1228,11 @@ def _finish_work_reply(
     clean_reply_fn,
 ) -> str:
     diff_stat = collect_work_diff_stat(repo_path)
+    if len(diff_stat) > 3000:  # leave room for the card in one chat message
+        diff_stat = diff_stat[:3000].rstrip() + "\n…(길어서 줄임)"
     if _has_publishable_changes(repo_path, branch):
         pkey = pending_work_key(item, agent)
-        save_pending_work(
+        task_id = save_pending_work(
             pkey,
             {
                 "kind": "publish",
@@ -1201,7 +1244,7 @@ def _finish_work_reply(
             },
             pending_file=pending_file,
         )
-        tail = _publish_banner(agent_mention, repo_name, branch)
+        tail = _publish_banner(agent_mention, repo_name, branch, task_id)
     else:
         tail = "🔒 변경된 파일이 없어 로컬 상태를 그대로 유지했습니다."
     footer = (
@@ -1210,7 +1253,7 @@ def _finish_work_reply(
         f"📝 **변경 요약**:\n```\n{diff_stat}\n```\n"
         f"{tail}"
     )
-    return clean_reply_fn(reply_text + footer)
+    return _with_card(reply_text, footer, clean_reply_fn)
 
 
 def _handle_pending_action(
@@ -1230,11 +1273,17 @@ def _handle_pending_action(
     repo_path = Path(str(pending.get("repo_path") or ""))
     branch = str(pending.get("branch") or "")
 
+    reply_id = reply_task_id(joined_request)
+    if approval_ids.mismatch(reply_id, pending):
+        return approval_ids.stale_reply(reply_id, pending)
+    already_taken = "이 작업은 방금 처리됐거나 새 요청으로 바뀌어서 아무것도 실행하지 않았어요. 가장 최근 카드를 확인해 주세요."
+
     if kind == "work":
         if is_cancel_reply(joined_request):
             if not is_owner_direct_item(item):
                 return "대기 중인 로컬 작업 취소는 대표님께서 직접 요청해 주세요."
-            pop_pending_work(pkey, pending_file=pending_file)
+            if not pop_pending_work(pkey, pending_file=pending_file, expected=pending):
+                return already_taken
             return f"알겠습니다, `{repo_name}` 로컬 작업을 취소했어요."
         if is_approval_reply(joined_request):
             if not is_owner_direct_item(item):
@@ -1242,9 +1291,9 @@ def _handle_pending_action(
                     "로컬 저장소 코드 작업 승인은 안전 규칙상 **대표님이 직접 확인해 주셔야** 실행됩니다. "
                     f"대표님께서 직접 `@{agent_mention} 승인` 또는 승인 버튼을 눌러 주세요."
                 )
-            approved = pop_pending_work(pkey, pending_file=pending_file)
+            approved = pop_pending_work(pkey, pending_file=pending_file, expected=pending)
             if not approved:
-                return None
+                return already_taken
             create_if_missing = bool(approved.get("create_if_missing"))
             if not repo_path.is_dir() and not create_if_missing:
                 return f"승인된 `{repo_name}` 저장소 경로를 찾을 수 없어 작업을 중단했습니다."
@@ -1257,7 +1306,8 @@ def _handle_pending_action(
         if is_keep_local_reply(joined_request) or is_cancel_reply(joined_request):
             if not is_owner_direct_item(item):
                 return "대기 중인 PR 작업 취소는 대표님께서 직접 요청해 주세요."
-            pop_pending_work(pkey, pending_file=pending_file)
+            if not pop_pending_work(pkey, pending_file=pending_file, expected=pending):
+                return already_taken
             return f"알겠습니다, `{repo_name}` (`{branch}`) 변경 사항은 로컬 브랜치에만 두고 PR은 올리지 않았어요."
         and_merge = is_publish_and_merge_reply(joined_request)
         if and_merge or is_publish_reply(joined_request):
@@ -1266,9 +1316,9 @@ def _handle_pending_action(
                     "원격 푸시와 PR 생성은 안전 규칙상 **대표님이 직접 승인해 주셔야** 실행됩니다. "
                     f"대표님께서 직접 `@{agent_mention} 올려` 또는 PR 올리기 버튼을 눌러 주세요."
                 )
-            approved = pop_pending_work(pkey, pending_file=pending_file)
+            approved = pop_pending_work(pkey, pending_file=pending_file, expected=pending)
             if not approved:
-                return None
+                return already_taken
             if not repo_path.is_dir():
                 return f"`{repo_name}` 저장소 경로를 찾을 수 없어 PR 생성을 중단했습니다."
             summary = str(approved.get("summary") or "")
@@ -1279,7 +1329,7 @@ def _handle_pending_action(
                 _m_ok, m_msg = merge_work_pr(repo_path, repo_name, branch, pr_url)
                 return f"{msg}\n{m_msg}"
             if pr_url:
-                save_pending_work(
+                task_id = save_pending_work(
                     pkey,
                     {
                         "kind": "merge",
@@ -1291,7 +1341,7 @@ def _handle_pending_action(
                     },
                     pending_file=pending_file,
                 )
-                return msg + _merge_banner(agent_mention, repo_name, branch)
+                return msg + _merge_banner(agent_mention, repo_name, branch, task_id)
             return msg
         return None
 
@@ -1299,7 +1349,8 @@ def _handle_pending_action(
         if is_keep_local_reply(joined_request) or is_cancel_reply(joined_request):
             if not is_owner_direct_item(item):
                 return "PR 머지 대기는 대표님께서 직접 닫아 주세요."
-            pop_pending_work(pkey, pending_file=pending_file)
+            if not pop_pending_work(pkey, pending_file=pending_file, expected=pending):
+                return already_taken
             return f"알겠습니다, `{repo_name}` PR은 열린 상태로 두고 머지는 보류할게요."
         if is_merge_reply(joined_request):
             if not is_owner_direct_item(item):
@@ -1307,9 +1358,9 @@ def _handle_pending_action(
                     "PR 머지는 안전 규칙상 **대표님이 직접 승인해 주셔야** 실행됩니다. "
                     f"대표님께서 직접 `@{agent_mention} 머지` 또는 PR 머지 버튼을 눌러 주세요."
                 )
-            approved = pop_pending_work(pkey, pending_file=pending_file)
+            approved = pop_pending_work(pkey, pending_file=pending_file, expected=pending)
             if not approved:
-                return None
+                return already_taken
             pr_url = str(approved.get("pr_url") or "")
             if not repo_path.is_dir() or not pr_url:
                 return "머지할 PR 정보를 찾을 수 없어 중단했습니다."
@@ -1588,8 +1639,8 @@ def run_claude_linked(
             sessions_file=sessions_file,
         )
 
-    if needs_approval_offer and repo_name and repo_path_str:
-        save_pending_work(
+    if needs_approval_offer and repo_name and repo_path_str and clean_reply_fn(reply_text) != "__PASS__":
+        task_id = save_pending_work(
             pkey,
             {
                 "kind": "work",
@@ -1603,8 +1654,8 @@ def run_claude_linked(
             pending_file=pending_file,
         )
         banner_label = f"{repo_name} · 새 프로젝트" if pending_create_if_missing else repo_name
-        reply_text = reply_text + _approval_banner("Claude", banner_label)
-    elif repo_name:
+        return _with_card(reply_text, _approval_banner("Claude", banner_label, task_id), clean_reply_fn)
+    if repo_name:
         reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
     else:
         missing = missing_repo_note(joined_request, repos, allow_code_room=allow_code_room, forced=forced_plan)
@@ -1979,8 +2030,8 @@ def run_agy_linked(
             sessions_file=sessions_file,
         )
 
-    if needs_approval_offer and repo_name and repo_path_str:
-        save_pending_work(
+    if needs_approval_offer and repo_name and repo_path_str and clean_reply_fn(reply_text) != "__PASS__":
+        task_id = save_pending_work(
             pkey,
             {
                 "kind": "work",
@@ -1994,8 +2045,8 @@ def run_agy_linked(
             pending_file=pending_file,
         )
         banner_label = f"{repo_name} · 새 프로젝트" if pending_create_if_missing else repo_name
-        reply_text = reply_text + _approval_banner("Antigravity", banner_label)
-    elif repo_name:
+        return _with_card(reply_text, _approval_banner("Antigravity", banner_label, task_id), clean_reply_fn)
+    if repo_name:
         reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
     else:
         missing = missing_repo_note(joined_request, repos, allow_code_room=allow_code_room, forced=forced_plan)
