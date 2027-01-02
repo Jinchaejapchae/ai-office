@@ -824,9 +824,11 @@ def test_code_rooms_can_be_extended_by_env(monkeypatch):
 def _client_short_control_pattern(client: str) -> re.Pattern:
     root = Path(__file__).resolve().parent.parent
     if client == "web":
-        # 웹앱은 다른 저장소(ai-office-web)다. 옆 폴더에 받아 둔 것이 있을 때만 본다. PR의 자동 시험은 받아서 본다.
-        app_js = Path(os.environ.get("AI_OFFICE_WEB_DIR") or root.parent / "ai-office-web") / "app.js"
-        if not app_js.is_file():
+        # 웹앱은 다른 저장소(ai-office-web)다. 옆 폴더에 받아 둔 것이 있을 때만 본다.
+        # PR의 자동 시험은 AI_OFFICE_WEB_DIR로 정해 주므로, 파일이 없으면 건너뛰지 않고 실패한다.
+        given = os.environ.get("AI_OFFICE_WEB_DIR")
+        app_js = Path(given or root.parent / "ai-office-web") / "app.js"
+        if not given and not app_js.is_file():
             pytest.skip("ai-office-web 폴더가 옆에 없음")
         src = re.search(r"const CODING_SHORT_CONTROL_RE = /(.+)/i;", app_js.read_text(encoding="utf-8")).group(1)
     else:

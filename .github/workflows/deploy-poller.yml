@@ -47,7 +47,7 @@ jobs:
         working-directory: worker
         run: python -m pytest -q
         env:
-          AI_OFFICE_WEB_DIR: ${{ github.workspace }}/ai-office-web
+          AI_OFFICE_WEB_DIR: ${{ github.event_name == 'pull_request' && format('{0}/ai-office-web', github.workspace) || '' }}
       - name: Deploy script tests
         working-directory: deploy/oracle-poller
         run: python -m pytest -q
