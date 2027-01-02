@@ -1138,6 +1138,7 @@ struct ChatItem: Codable, Hashable, Identifiable {
     let conclusion: ConclusionData?
     var target: String? = nil
     var cancelled: Bool? = nil
+    var approval: ItemApproval? = nil
 }
 
 struct ActiveMeeting: Codable, Hashable, Identifiable {
@@ -1197,6 +1198,7 @@ struct FeedResponse: Codable {
     let total_session_items: Int?
     let archived_sessions_count: Int?
     let active_session: RemoteSession?
+    let approvals: [Approval]?
 }
 
 struct AgentStatusEntry: Codable, Equatable {
@@ -1572,9 +1574,7 @@ enum OfficeThemePreset: String, CaseIterable, Identifiable {
 
 @MainActor
 final class OfficeStore: ObservableObject {
-    @Published var items: [ChatItem] = [] {
-        didSet { refreshApprovals() }
-    }
+    @Published var items: [ChatItem] = []
     @Published var activeMeetings: [ActiveMeeting] = []
     @Published var agendas: [AgendaItem] = []
     @Published var sessions: [ChatSession] = [
@@ -1708,12 +1708,7 @@ final class OfficeStore: ObservableObject {
     @Published var approvalViews: [ApprovalView] = []
     @Published var approvalFocus: ApprovalFocus? = nil
     var approvalPresses: [String: ApprovalPress] = [:]
-    var approvalHistory: [ApprovalMessage] = []
-    var approvalHistoryCursor: Int? = nil
-    var approvalHistoryPages: Int = 0
-    var approvalHistoryComplete: Bool = false
-    var approvalHistoryLoading: Bool = false
-    var approvalHistoryRun: Int = 0
+    @Published var approvals: [Approval]? = nil  // 이 세션의 피드를 받기 전에는 nil
     /// 어느 기기에서든 마지막으로 연 세션
     @Published var remoteSession: RemoteSession? = nil
     private var notifiedItemIDs: Set<String> = []
@@ -3078,8 +3073,6 @@ final class OfficeStore: ObservableObject {
                 rebuildArtifactCaches(for: [])
                 items = []
             }
-        } else {
-            refreshApprovals()
         }
         Task { await refreshFeed() }
     }
@@ -3216,7 +3209,6 @@ final class OfficeStore: ObservableObject {
                     if !self.hasLoadedFeedOnce { self.hasLoadedFeedOnce = true }
                     if self.errorMessage != nil { self.errorMessage = nil }
                     self.reportFeedHealthSuccess()
-                    Task { await self.loadApprovalHistory() }
                     return
                 }
                 if http.statusCode == 401 {
@@ -3382,8 +3374,7 @@ final class OfficeStore: ObservableObject {
                 self.errorMessage = nil
             }
             self.reportFeedHealthSuccess()
-            self.refreshApprovals()
-            Task { await self.loadApprovalHistory() }
+            self.setApprovals(decoded.approvals ?? [])
 
             let unacked = self.items
                 .filter { $0.acked != true && $0.status == "done" && !self.ackSentIDs.contains($0.id) }
@@ -3468,7 +3459,7 @@ final class OfficeStore: ObservableObject {
             pattern: #"^(?:(?:@\S+\s+)*(?:승인(?:해|해줘|합니다|할게)?|진행(?:해|해줘|하세요|하자)?|실행(?:해|해줘)?|허용(?:해|해줘|할게)?|바로\s*(?:실행|진행|해줘|고쳐줘)|해줘|고쳐줘|수정해줘|그렇게\s*해|올려(?:줘|주세요)?|푸시(?:해|해줘)?|pr\s*(?:올려|올려줘|올리기|생성|만들어|만들어줘)|올리고\s*머지(?:해|해줘)?|푸시하고\s*머지(?:해|해줘)?|pr\s*올리고\s*머지(?:해|해줘)?|push\s*(?:and|&)\s*merge|머지(?:해|해줘|합니다)?|pr\s*머지(?:해|해줘)?|병합(?:해|해줘)?|취소(?:해|해줘|합니다)?|중단(?:해)?|중지|그만|아니(?:요)?|안\s*(?:할게|해)|하지\s*마|유지(?:해|해줘)?|로컬\s*유지|나중에|닫기|그냥\s*둬|놔둬|응|어|ㅇㅇ|ㅇㅋ|오케이|좋아|ok|okay|yes|y|n|no|go|proceed|run|allow|approve|approved|push|pr|merge|cancel|stop|abort|keep|later))[!.~?\s]*$"#,
             options: [.caseInsensitive]
         ) {
-            let words = ApprovalRules.splitTaskID(trimmed).words // "승인 #k7q2m"도 그대로 보낸다
+            let words = ApprovalRules.withoutTaskID(trimmed) // "승인 #k7q2m"도 그대로 보낸다
             if ctrlRe.firstMatch(in: words, range: NSRange(words.startIndex..., in: words)) != nil {
                 return trimmed
             }
