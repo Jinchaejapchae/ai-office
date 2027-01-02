@@ -237,8 +237,7 @@ def test_mac_perf_pagination_delta_cache_and_lazy_html():
     assert "private struct PaneResizeHandle: View" in main_swift
     assert ".transition(.move(edge: .leading).combined(with: .opacity))" in main_swift
     assert ".transition(.move(edge: .trailing).combined(with: .opacity))" in main_swift
-    assert ".animation(OfficeMotion.sidebar, value: store.showSessions)" in main_swift
-    assert ".animation(OfficeMotion.sidebar, value: store.showWorkspace)" in main_swift
+    assert ".animation(OfficeMotion.sidebar, value: panes)" in main_swift
     # Ban invalid mixed SwiftUI .frame(width:..., maxHeight:...) / .frame(height:..., maxWidth:...) overloads
     import re
     bad_frame = re.compile(
