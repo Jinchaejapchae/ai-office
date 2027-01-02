@@ -1624,6 +1624,8 @@ final class OfficeStore: ObservableObject {
     @Published var showExtraParticipants: Bool = false
     @Published var showExtraOneOnOne: Bool = false
     @Published var showWorkspace: Bool = true
+    /// 창이 좁아 패널이 다 못 들어갈 때 사용자가 방금 연 패널(PaneLayout).
+    @Published var frontPane: PaneLayout.Pane? = nil
     @Published var workspaceTab: WorkspaceTab = .preview
     @Published var selectedArtifactID: String? = nil
     @Published var dismissedArtifactIDs: Set<String> = []
@@ -1994,6 +1996,7 @@ final class OfficeStore: ObservableObject {
             selectedArtifactID = art.id
             workspaceTab = .preview
             showWorkspace = true
+            frontPane = .workspace
         }
         if let hid = offloadedHTMLArtifactID(in: art.inlineContent) {
             Task { [weak self] in
@@ -5279,7 +5282,7 @@ struct SettingsPopoverView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 664, height: 480)
+        .frame(maxWidth: 664, maxHeight: 480)  // 창이 이보다 작으면 창에 맞춰 줄어든다
         .onAppear {
             Task {
                 await store.loadAdminInvitedRooms()
@@ -6082,6 +6085,7 @@ private struct PaneResizeHandle: View {
     @Binding var width: CGFloat
     let range: ClosedRange<CGFloat>
     let direction: CGFloat // +1 for left sidebar, -1 for right sidebar
+    let shownWidth: CGFloat // 좁은 창에서는 width보다 좁게 보인다. 끌기는 보이는 폭에서 시작한다.
     @State private var dragStartWidth: CGFloat? = nil
     @State private var isHovering: Bool = false
 
@@ -6107,7 +6111,7 @@ private struct PaneResizeHandle: View {
             DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     if dragStartWidth == nil {
-                        dragStartWidth = width
+                        dragStartWidth = min(width, max(range.lowerBound, shownWidth))
                     }
                     let base = dragStartWidth ?? width
                     let proposed = base + value.translation.width * direction
@@ -6133,41 +6137,58 @@ struct ContentView: View {
     /// 창 가장자리를 끄는 중이면 windowWidth를 매 프레임 바꾸지 않는다. 바꿀 때마다 화면 전체를 다시 그려서 버벅인다.
     @State private var isWindowLiveResizing: Bool = false
 
+    /// 창 폭이 어느 단계인지. 창을 끄는 중에도 바로 바꾼다(단계가 바뀔 때만 다시 그린다).
+    @State private var room: PaneLayout.Room = .both
+
+    private var visiblePanes: PaneLayout.Visible {
+        PaneLayout.visible(room, sessions: store.showSessions, workspace: store.showWorkspace, front: store.frontPane)
+    }
+
+    private var paneWidths: (sessions: CGFloat, workspace: CGFloat, chat: CGFloat) {
+        PaneLayout.widths(window: windowWidth, visible: visiblePanes, sessions: sessionsWidth, workspace: workspaceWidth)
+    }
+
+    /// 보이면 닫고, 안 보이면(좁아서 숨은 것도) 연다.
+    private func togglePane(_ pane: PaneLayout.Pane) {
+        let shown = visiblePanes
+        let isShown = pane == .sessions ? shown.sessions && !shown.workspaceCovers : shown.workspace || shown.workspaceCovers
+        withAnimation(OfficeMotion.sidebar) {
+            if pane == .sessions { store.showSessions = !isShown } else { store.showWorkspace = !isShown }
+            store.frontPane = isShown ? nil : pane
+        }
+    }
+
     /// 사이드바가 다 열리고 닫힌 뒤의 대화 칸 폭. 스프링 중간값이 아니라 끝값이라 토글할 때 한 번만 바뀐다.
     /// 말풍선 폭을 이 값으로 미리 맞춰 두면 사이드바가 움직이는 동안 글자를 다시 줄바꿈하지 않는다.
     private var targetChatWidth: CGFloat {
         guard windowWidth > 0 else { return 0 }
-        var w = windowWidth
-        if store.showSessions { w -= sessionsWidth + 6 }
-        if store.showWorkspace { w -= workspaceWidth + 6 }
-        return max(380, w)
+        return paneWidths.chat
     }
 
     var body: some View {
+        let panes = visiblePanes
+        let widths = paneWidths
         ZStack {
-            HStack(spacing: 0) {
-                if store.showSessions {
+            PaneRow(visible: panes, sessionsWidth: sessionsWidth, workspaceWidth: workspaceWidth) {
+                if panes.sessions {
                     HStack(spacing: 0) {
                         SessionSidebarView()
                             .environmentObject(store)
-                            .frame(width: sessionsWidth)
-                            .frame(maxHeight: .infinity)
-                        PaneResizeHandle(width: $sessionsWidth, range: 190...320, direction: 1)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        PaneResizeHandle(width: $sessionsWidth, range: PaneLayout.sessionsRange, direction: 1, shownWidth: widths.sessions)
                     }
                     .transition(.move(edge: .leading).combined(with: .opacity))
                     .zIndex(1)
                 }
                 chatPane
                     .environment(\.feedTargetWidth, targetChatWidth)
-                    .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-                    .layoutPriority(1)
-                if store.showWorkspace {
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if panes.workspace {
                     HStack(spacing: 0) {
-                        PaneResizeHandle(width: $workspaceWidth, range: 320...720, direction: -1)
+                        PaneResizeHandle(width: $workspaceWidth, range: PaneLayout.workspaceRange, direction: -1, shownWidth: widths.workspace)
                         WorkspacePanelView()
                             .environmentObject(store)
-                            .frame(width: workspaceWidth)
-                            .frame(maxHeight: .infinity)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                     .zIndex(1)
@@ -6177,7 +6198,14 @@ struct ContentView: View {
             .background(
                 GeometryReader { geo in
                     Color.clear
-                        .onAppear { windowWidth = geo.size.width }
+                        .onAppear {
+                            windowWidth = geo.size.width
+                            room = PaneLayout.room(geo.size.width)
+                        }
+                        .onChange(of: PaneLayout.room(geo.size.width)) { _, r in
+                            store.frontPane = nil
+                            withAnimation(OfficeMotion.sidebar) { room = r }
+                        }
                         .onChange(of: geo.size.width) { _, w in
                             if !isWindowLiveResizing { windowWidth = w }
                         }
@@ -6190,8 +6218,17 @@ struct ContentView: View {
                         }
                 }
             )
-            .animation(OfficeMotion.sidebar, value: store.showSessions)
-            .animation(OfficeMotion.sidebar, value: store.showWorkspace)
+            .animation(OfficeMotion.sidebar, value: panes)
+
+            // 창이 좁아 옆에 둘 자리가 없을 때 연 작업 패널은 대화 위에 덮는다
+            if panes.workspaceCovers {
+                WorkspacePanelView()
+                    .environmentObject(store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                    .zIndex(10)
+            }
 
             // 모델 / 코딩 팝오버 외부 클릭 시 부드러운 스프링 닫기
             if showModelPopover || showCodingPopover {
@@ -6209,9 +6246,9 @@ struct ContentView: View {
 
             // 모델 버튼 바로 왼쪽 바깥(세션 사이드바 쪽)으로 부드럽게 열리는 모델 팝오버
             if showModelPopover {
-                let leftChatEdge: CGFloat = store.showSessions ? (sessionsWidth + 6) : 0
-                let modelLeading: CGFloat = store.showSessions ? max(10, leftChatEdge - 236 + 6) : 14
-                let modelBottom: CGFloat = store.showSessions ? 58 : 96
+                let leftChatEdge: CGFloat = panes.sessions ? (widths.sessions + 6) : 0
+                let modelLeading: CGFloat = panes.sessions ? max(10, leftChatEdge - 236 + 6) : 14
+                let modelBottom: CGFloat = 96  // 버튼 위에 연다(카드가 넓어 옆으로 열면 버튼을 덮는다)
                 VStack {
                     Spacer(minLength: 0)
                     HStack {
@@ -6224,11 +6261,11 @@ struct ContentView: View {
                 .transition(
                     .asymmetric(
                         insertion: .opacity
-                            .combined(with: .scale(scale: 0.90, anchor: store.showSessions ? .bottomTrailing : .bottomLeading))
-                            .combined(with: .offset(x: store.showSessions ? 12 : 0, y: 6)),
+                            .combined(with: .scale(scale: 0.90, anchor: panes.sessions ? .bottomTrailing : .bottomLeading))
+                            .combined(with: .offset(x: panes.sessions ? 12 : 0, y: 6)),
                         removal: .opacity
-                            .combined(with: .scale(scale: 0.94, anchor: store.showSessions ? .bottomTrailing : .bottomLeading))
-                            .combined(with: .offset(x: store.showSessions ? 8 : 0, y: 4))
+                            .combined(with: .scale(scale: 0.94, anchor: panes.sessions ? .bottomTrailing : .bottomLeading))
+                            .combined(with: .offset(x: panes.sessions ? 8 : 0, y: 4))
                     )
                 )
                 .zIndex(25)
@@ -6236,9 +6273,9 @@ struct ContentView: View {
 
             // 코딩 버튼 바로 오른쪽 바깥(워크스페이스 쪽)으로 부드럽게 열리는 코딩 팝오버
             if showCodingPopover {
-                let rightChatInset: CGFloat = store.showWorkspace ? (workspaceWidth + 6) : 0
-                let codingTrailing: CGFloat = store.showWorkspace ? max(10, rightChatInset - 276 + 6) : 14
-                let codingBottom: CGFloat = store.showWorkspace ? 58 : 96
+                let rightChatInset: CGFloat = panes.workspace ? (widths.workspace + 6) : 0
+                let codingTrailing: CGFloat = panes.workspace ? max(10, rightChatInset - 276 + 6) : 14
+                let codingBottom: CGFloat = panes.workspace ? 58 : 96
                 VStack {
                     Spacer(minLength: 0)
                     HStack {
@@ -6251,11 +6288,11 @@ struct ContentView: View {
                 .transition(
                     .asymmetric(
                         insertion: .opacity
-                            .combined(with: .scale(scale: 0.90, anchor: store.showWorkspace ? .bottomLeading : .bottomTrailing))
-                            .combined(with: .offset(x: store.showWorkspace ? -12 : 0, y: 6)),
+                            .combined(with: .scale(scale: 0.90, anchor: panes.workspace ? .bottomLeading : .bottomTrailing))
+                            .combined(with: .offset(x: panes.workspace ? -12 : 0, y: 6)),
                         removal: .opacity
-                            .combined(with: .scale(scale: 0.94, anchor: store.showWorkspace ? .bottomLeading : .bottomTrailing))
-                            .combined(with: .offset(x: store.showWorkspace ? -8 : 0, y: 4))
+                            .combined(with: .scale(scale: 0.94, anchor: panes.workspace ? .bottomLeading : .bottomTrailing))
+                            .combined(with: .offset(x: panes.workspace ? -8 : 0, y: 4))
                     )
                 )
                 .zIndex(25)
@@ -6299,6 +6336,7 @@ struct ContentView: View {
                             lineWidth: 1
                         )
                 )
+                .padding(10)
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.52 : 0.20), radius: 30, x: 0, y: 14)
                 .transition(
                     .asymmetric(
@@ -6330,9 +6368,7 @@ struct ContentView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    withAnimation(OfficeMotion.sidebar) {
-                        store.showSessions.toggle()
-                    }
+                    togglePane(.sessions)
                 } label: {
                     Label("세션", systemImage: "sidebar.left")
                 }
@@ -6375,9 +6411,7 @@ struct ContentView: View {
                 .help("회의 설정")
 
                 Button {
-                    withAnimation(OfficeMotion.sidebar) {
-                        store.showWorkspace.toggle()
-                    }
+                    togglePane(.workspace)
                 } label: {
                     Label("워크스페이스", systemImage: "sidebar.right")
                 }
@@ -6603,7 +6637,10 @@ struct ContentView: View {
             HStack(alignment: .center, spacing: 6) {
                 activeAgentsStrip
                 Spacer(minLength: 6)
-                codingToggleStrip
+                ViewThatFits(in: .horizontal) {
+                    codingToggleStrip(showsRepo: true)
+                    codingToggleStrip(showsRepo: false)  // 대화 칸이 좁으면 저장소 이름을 뺀다
+                }
             }
             .padding(.horizontal, 14)
             .padding(.top, 6)
@@ -6621,7 +6658,7 @@ struct ContentView: View {
         }
     }
 
-    private var codingToggleStrip: some View {
+    private func codingToggleStrip(showsRepo: Bool) -> some View {
         let repoDisp = store.bridgeRepoDisplayLabel
         return Button {
             withAnimation(OfficeMotion.snappy) {
@@ -6633,7 +6670,7 @@ struct ContentView: View {
                 Circle()
                     .fill(store.bridgeWorkMode ? Color.green : Color.secondary.opacity(0.55))
                     .frame(width: 6, height: 6)
-                Text(store.bridgeWorkMode ? "Coding ON · \(repoDisp)" : "Coding")
+                Text(store.bridgeWorkMode ? (showsRepo ? "Coding ON · \(repoDisp)" : "Coding ON") : "Coding")
                     .font(.system(size: 12, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -6850,12 +6887,13 @@ struct ContentView: View {
                     .buttonStyle(SnappyPressButtonStyle(scale: 0.97, elevated: false))
                 }
             }
+        .scrollsWhenTooTall()
         .padding(12)
         .frame(width: 276)
         .background(
             // 그림자는 카드 모양에만: 안에서 로고가 계속 움직여도 큰 그림자를 매 프레임 다시 그리지 않는다.
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))
+                .fill(Color(nsColor: .windowBackgroundColor))  // 불투명: 뒤의 대화 글이 비치지 않게
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
         )
         .overlay(
@@ -7009,12 +7047,13 @@ struct ContentView: View {
                         .padding(8)
                 }
             }
+        .scrollsWhenTooTall()
         .padding(10)
         .frame(width: 320)  // 사용량 줄("5시간 한도 · 약 4시간 9분 후 초기화  97% 남음")이 한 줄에 들어가게
         .background(
             // 그림자는 카드 모양에만: 안에서 로고가 계속 움직여도 큰 그림자를 매 프레임 다시 그리지 않는다.
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.96 : 0.98))
+                .fill(Color(nsColor: .windowBackgroundColor))  // 불투명: 뒤의 대화 글이 비치지 않게
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.15), radius: 22, x: 0, y: 10)
         )
         .overlay(
@@ -7034,6 +7073,16 @@ struct ContentView: View {
     }
 
 
+}
+
+private extension View {
+    /// 창이 낮아 카드가 다 안 들어가면 잘리는 대신 카드 안에서 스크롤한다.
+    func scrollsWhenTooTall() -> some View {
+        ViewThatFits(in: .vertical) {
+            self
+            ScrollView(.vertical) { self }
+        }
+    }
 }
 
 // MARK: - Right Workspace Panel (시각화 · 파일 미리보기 + 협업 보드)
