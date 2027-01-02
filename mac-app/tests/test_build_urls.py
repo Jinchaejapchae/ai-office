@@ -79,6 +79,6 @@ def test_publish_refuses_a_shared_app_without_a_web_address(tmp_path):
 
 
 def test_local_scripts_get_the_relay_of_this_app():
-    src = (ROOT / "Sources/AIOfficeApp.swift").read_text(encoding="utf-8")
+    src = (ROOT / "Sources/OfficeStore+LocalTools.swift").read_text(encoding="utf-8")
     body = src.split("func runLocalPython(", 1)[1].split("proc.run()", 1)[0]
     assert "let relay = relayURL" in body and 'env["AI_OFFICE_RELAY_URL"] = relay' in body

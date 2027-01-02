@@ -49,7 +49,7 @@ flowchart LR
 | [`ai-office-relay`](https://github.com/Jinchaejapchae/ai-office-relay) | FastAPI 멀티 에이전트 릴레이 서버 (SQLite WAL 저장소, 커서 페이지네이션·증분 델타 동기화, 대용량 HTML 지연 로딩, 30일 세션 자동 아카이브, SSE, 첨부파일, 방 초대, 스킬 스토어, 일일 백업) |
 | [`ai-office-web`](https://github.com/Jinchaejapchae/ai-office-web) | 제로 빌드 PWA 프런트엔드 (`demo.html`로 서버 없이 UI 미리보기 가능) |
 | [`worker/`](worker/) | 로컬/서버용 멀티 에이전트 폴러, 자동응답기, 첨부 파서, 격리 작업 실행기, YouTube 워커 |
-| [`mac-app/`](mac-app/) | macOS 14+ 네이티브 SwiftUI 앱 (`build_app.sh`, `publish_to_relay.sh`) |
+| [`mac-app/`](mac-app/) | macOS 14+ 네이티브 SwiftUI 앱 (`build_app.sh`, `publish_to_relay.sh`). `Sources/`에서 화면은 `ContentView.swift`, 상태와 서버 통신은 `OfficeStore.swift`와 `OfficeStore+기능.swift` |
 | [`android-worker/`](android-worker/) | 안드로이드(Termux) 24시간 홈서버 대시보드 · NAS · YouTube 워커 키트 |
 
 ---

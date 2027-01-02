@@ -42,9 +42,12 @@ import Foundation
 
 
 def test_app_sends_key_only_through_relay_auth():
-    app = (SOURCES / "AIOfficeApp.swift").read_text(encoding="utf-8")
-    assert "URLSession.shared" not in app
-    assert not re.search(r"forHTTPHeaderField:\s*\"X-API-Key\"", app)
+    for source in SOURCES.glob("*.swift"):
+        if source.name == "RelayAuth.swift":
+            continue
+        code = source.read_text(encoding="utf-8")
+        assert "URLSession.shared" not in code, source.name
+        assert not re.search(r"forHTTPHeaderField:\s*\"X-API-Key\"", code), source.name
 
 
 class _Server(ThreadingHTTPServer):

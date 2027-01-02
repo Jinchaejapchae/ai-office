@@ -832,7 +832,7 @@ def _client_short_control_pattern(client: str) -> re.Pattern:
             pytest.skip("ai-office-web 폴더가 옆에 없음")
         src = re.search(r"const CODING_SHORT_CONTROL_RE = /(.+)/i;", app_js.read_text(encoding="utf-8")).group(1)
     else:
-        swift = (root / "mac-app" / "Sources" / "AIOfficeApp.swift").read_text(encoding="utf-8")
+        swift = (root / "mac-app" / "Sources" / "OfficeStore+Messages.swift").read_text(encoding="utf-8")
         src = re.search(r'pattern: #"(\^\(\?:\(\?:@\\S\+\\s\+\)\*.+?)"#', swift).group(1)
     return re.compile(src, re.IGNORECASE)
 
