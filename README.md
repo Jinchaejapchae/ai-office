@@ -93,7 +93,7 @@ python3 worker/poller.py \
 
 ### 4. macOS 네이티브 SwiftUI 앱 빌드 (선택, macOS 14+)
 ```bash
-AI_OFFICE_RELAY_URL="http://localhost:8000" bash mac-app/build_app.sh
+AI_OFFICE_RELAY_URL="http://localhost:8000" AI_OFFICE_WEB_URL="http://localhost:8080" bash mac-app/build_app.sh
 open "$HOME/Applications/AI 비서실.app"
 ```
 앱 실행 후 설정(⚙️)에서 본인의 릴레이 주소와 API 키/Google 로그인을 연결하면 바로 사용할 수 있습니다.

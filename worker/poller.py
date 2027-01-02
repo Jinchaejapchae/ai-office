@@ -45,7 +45,20 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 import cli_run  # noqa: E402
 import private_email  # noqa: E402
-DEFAULT_RELAY_URL = os.environ.get("AI_OFFICE_RELAY_URL", "http://localhost:8000").rstrip("/")
+
+
+def _default_relay_url(config_dir: Path | None = None) -> str:
+    """AI_OFFICE_RELAY_URL, then ~/.config/ai-office/relay_url (the Mac app reads it too), then localhost."""
+    url = os.environ.get("AI_OFFICE_RELAY_URL", "").strip()
+    if not url:
+        try:
+            url = ((config_dir or Path.home() / ".config" / "ai-office") / "relay_url").read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            url = ""
+    return (url or "http://localhost:8000").rstrip("/")
+
+
+DEFAULT_RELAY_URL = _default_relay_url()
 DEFAULT_SOURCE = os.environ.get("AI_OFFICE_SOURCE", "antigravity").strip() or "antigravity"
 DEFAULT_KEY_FILE = Path(os.environ.get("AI_OFFICE_KEY_FILE", Path.home() / ".config" / "ai-office" / "api_key"))
 DEFAULT_ROOM_KEYS_DIR = Path(os.environ.get("AI_OFFICE_ROOM_KEYS_DIR", Path.home() / ".config" / "ai-office" / "room_keys"))
