@@ -6154,6 +6154,8 @@ struct ContentView: View {
         let isShown = pane == .sessions ? shown.sessions && !shown.workspaceCovers : shown.workspace || shown.workspaceCovers
         withAnimation(OfficeMotion.sidebar) {
             if pane == .sessions { store.showSessions = !isShown } else { store.showWorkspace = !isShown }
+            // 세션 목록을 닫으면 대화만 남긴다. 자리가 없어 숨어 있던 작업 패널이 대신 튀어나오지 않게 한다.
+            if pane == .sessions && isShown && !shown.workspace { store.showWorkspace = false }
             store.frontPane = isShown ? nil : pane
         }
     }
@@ -6203,7 +6205,8 @@ struct ContentView: View {
                             room = PaneLayout.room(geo.size.width)
                         }
                         .onChange(of: PaneLayout.room(geo.size.width)) { _, r in
-                            store.frontPane = nil
+                            // 좁은 단계끼리 오갈 때는 방금 연 패널을 그대로 둔다
+                            if r == .both || room == .both { store.frontPane = nil }
                             withAnimation(OfficeMotion.sidebar) { room = r }
                         }
                         .onChange(of: geo.size.width) { _, w in
