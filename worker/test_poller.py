@@ -982,6 +982,16 @@ def test_auto_responder_injects_active_skills_into_system_prompt():
     assert "lee님" not in prompt
 
 
+def test_no_installed_skill_is_left_out_of_the_prompt():
+    responder = _load("auto_responder_many_skills_test", "auto_responder.py")
+    many = [{"name": f"스킬{n:02}", "instructions": "가" * 1200} for n in range(24)]
+    block = responder._format_active_skills(many)
+    assert all(f"스킬{n:02}: 가" in block for n in range(24))
+    assert len(block) < 8300
+    assert "나" * 1200 in responder._format_active_skills([{"name": "하나", "instructions": "나" * 1200}])
+    assert responder._format_active_skills([]) == responder._format_active_skills(None) == ""
+
+
 def test_poller_syncs_session_attachments_and_reuses_cache(tmp_path, monkeypatch):
     downloads = []
 
