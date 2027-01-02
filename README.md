@@ -121,6 +121,9 @@ pytest -q relay/tests/
 # 워커 단위 테스트
 pytest -q worker/
 
+# 맥 앱 테스트 (Swift를 실제로 돌리는 것은 macOS에서만 실행)
+pytest -q mac-app/tests/
+
 # 안드로이드 홈서버 테스트
 pytest -q android-worker/test_android_server.py
 ```

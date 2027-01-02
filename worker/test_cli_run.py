@@ -2,7 +2,6 @@
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -222,49 +221,7 @@ def test_context_length_uses_the_last_call():
     assert bridge._is_long_session({"turns": 9, "context_tokens": 120_000, "base_tokens": 76_000})
 
 
-# ---- 맥 앱 교체 ----
-
-UPDATER = Path(__file__).resolve().parent.parent / "mac-app" / "Sources" / "AppUpdater.swift"
-
-
-def test_updater_checks_signature_before_touching_the_current_app():
-    src = UPDATER.read_text(encoding="utf-8")
-    # The rollback function above also quits the app (after checking the backup), so look inside the update itself.
-    update = src[src.index("func performAppUpdate()"):]
-    assert update.index('"--verify", "--deep", "--strict", extractedApp.path') < update.index("NSApp.terminate(nil)")
-    assert 'newInfo?["CFBundleIdentifier"] as? String == Bundle.main.bundleIdentifier' in src
-
-
-@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("cc"), reason="맥 전용")
-@pytest.mark.parametrize("new_app_runs,old_quits", [(True, True), (False, True), (False, False)])
-def test_updater_keeps_the_old_app_when_the_new_one_does_not_stay_open(tmp_path, new_app_runs, old_quits):
-    script = UPDATER.read_text(encoding="utf-8").split('let script = """', 1)[1].split('"""', 1)[0]
-    target, new, work = tmp_path / "AI 비서실.app", tmp_path / "work" / "AI 비서실.app", tmp_path / "work"
-    opened = tmp_path / "opened"
-    for app, version, body in ((target, "old", "sleep(40);"), (new, "new", "sleep(40);" if new_app_runs else "")):
-        exe = app / "Contents" / "MacOS" / "AIOffice"
-        exe.parent.mkdir(parents=True)
-        (tmp_path / "m.c").write_text("#include <unistd.h>\nint main(){%s return 1;}" % body)
-        subprocess.run(["cc", str(tmp_path / "m.c"), "-o", str(exe)], check=True)
-        (app / "version").write_text(version)
-    stub = tmp_path / "open"  # 실제 앱 대신 실행 파일만 띄운다
-    stub.write_text(f'#!/bin/sh\ncat "$1/version" >> "{opened}"\n"$1/Contents/MacOS/AIOffice" >/dev/null 2>&1 &\n')
-    stub.chmod(0o755)
-    for name, value in (("pid", "999999" if old_quits else str(os.getpid())), ("Self.shQuote(targetPath)", f"'{target}'"),
-                        ("Self.shQuote(extractedApp.path)", f"'{new}'"),
-                        ("Self.shQuote(backupPath)", f"'{target}.ota-backup'"), ("Self.shQuote(workRoot.path)", f"'{work}'")):
-        script = script.replace(f"\\({name})", value)
-    assert "\\(" not in script
-    script = script.replace("/usr/bin/open", f"'{stub}'").replace("sleep 0.5", "sleep 0.05").replace("sleep 1;", "sleep 0.1;").replace("sleep 0.25", "sleep 0.01")
-    try:
-        assert subprocess.run(["/bin/sh", "-c", script], timeout=30).returncode == (0 if old_quits else 1)
-        assert (target / "version").read_text() == ("new" if new_app_runs else "old")
-        assert (opened.read_text() if opened.exists() else "") == (
-            ("new" if new_app_runs else "newold") if old_quits else "")
-        assert not work.exists() and not Path(f"{target}.ota-backup").exists()
-    finally:
-        subprocess.run(["pkill", "-f", str(tmp_path)], check=False)
-
+# ---- 사용량 한도 ----
 
 def test_limit_message_and_reset_time():
     import datetime as dt

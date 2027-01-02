@@ -770,7 +770,9 @@ struct FeedScrollSectionView: View {
     /// 한 번만(애니메이션 없이) 새 폭으로 바꾼다.
     @State private var settledFeedWidth: CGFloat = 0
     @State private var feedWidthSettleTask: Task<Void, Never>?
-    @State private var visibleWindowCount: Int = 60
+    /// 한 번에 화면에 그리는 말풍선 수. 말풍선 하나가 메모리를 1MB 넘게 쓰므로 받아 둔 60개 중 최근 30개만 먼저 그린다.
+    private static let windowStep = 30
+    @State private var visibleWindowCount: Int = Self.windowStep
     /// 창 가장자리를 끄는 동안 고정해 두는 대화 내용 폭. 끄는 동안 매 프레임 모든 답을 다시 줄바꿈하면
     /// 창 크기 조절이 크게 버벅인다. 끌기가 끝나면 nil로 돌리고 한 번만 새 폭으로 맞춘다.
     @State private var liveResizeFrozenWidth: CGFloat? = nil
@@ -893,9 +895,9 @@ struct FeedScrollSectionView: View {
                                             Spacer()
                                             Button {
                                                 if hiddenOlderCount > 0 {
-                                                    visibleWindowCount += 60
+                                                    visibleWindowCount += Self.windowStep
                                                 } else if store.feedHasMoreOnServer && !store.isLoadingOlderMessages {
-                                                    visibleWindowCount += 60
+                                                    visibleWindowCount += 60 // 서버가 한 번에 주는 개수
                                                     Task { await store.loadOlderMessages() }
                                                 }
                                             } label: {
@@ -911,7 +913,7 @@ struct FeedScrollSectionView: View {
                                                     .background(Color.primary.opacity(0.06), in: Capsule())
                                                 } else if hiddenOlderCount > 0 {
                                                     Label(
-                                                        "이전 대화 \(min(60, hiddenOlderCount))개 더 보기 (남은 \(hiddenOlderCount)개)",
+                                                        "이전 대화 \(min(Self.windowStep, hiddenOlderCount))개 더 보기 (남은 \(hiddenOlderCount)개)",
                                                         systemImage: "arrow.up.circle"
                                                     )
                                                     .font(.system(size: 12, weight: .semibold))
@@ -1064,6 +1066,20 @@ struct FeedScrollSectionView: View {
                                 isNearBottom = true
                                 scrollToBottom(proxy, animated: true, settle: true, forceBottom: true)
                             }
+                            .onChange(of: store.approvalFocus) { _, focus in
+                                guard let focus, store.feedRows.contains(where: { $0.id == focus.itemID }) else { return }
+                                settleTask?.cancel()
+                                isNearBottom = false
+                                visibleWindowCount = max(visibleWindowCount, store.feedRows.count)
+                                settleTask = Task { @MainActor in
+                                    // 옛 말풍선이 그려지면서 위치가 밀리므로 자리를 잡은 뒤 한 번 더 옮긴다
+                                    for waitMs in [120, 400] as [UInt64] {
+                                        try? await Task.sleep(nanoseconds: waitMs * 1_000_000)
+                                        guard !Task.isCancelled else { return }
+                                        proxy.scrollTo(focus.itemID, anchor: .bottom)
+                                    }
+                                }
+                            }
                             .onDisappear {
                                 settleTask?.cancel()
                             }
@@ -1098,7 +1114,7 @@ struct FeedScrollSectionView: View {
             hasHydratedFeed = false
             knownRowIDs.removeAll()
             freshAnimatedIDs.removeAll()
-            visibleWindowCount = 60
+            visibleWindowCount = Self.windowStep
             suppressUnpinUntil = Date().addingTimeInterval(0.45)
             isNearBottom = true
         }

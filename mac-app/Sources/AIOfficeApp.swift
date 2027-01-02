@@ -1129,6 +1129,8 @@ struct ChatItem: Codable, Hashable, Identifiable {
     let agenda_id: String?
     let attachments: [AttachmentMeta]?
     let conclusion: ConclusionData?
+    var target: String? = nil
+    var cancelled: Bool? = nil
 }
 
 struct ActiveMeeting: Codable, Hashable, Identifiable {
@@ -1187,6 +1189,7 @@ struct FeedResponse: Codable {
     let cleared_before_seq: Int?
     let total_session_items: Int?
     let archived_sessions_count: Int?
+    let active_session: RemoteSession?
 }
 
 struct AgentStatusEntry: Codable, Equatable {
@@ -1562,7 +1565,9 @@ enum OfficeThemePreset: String, CaseIterable, Identifiable {
 
 @MainActor
 final class OfficeStore: ObservableObject {
-    @Published var items: [ChatItem] = []
+    @Published var items: [ChatItem] = [] {
+        didSet { refreshApprovals() }
+    }
     @Published var activeMeetings: [ActiveMeeting] = []
     @Published var agendas: [AgendaItem] = []
     @Published var sessions: [ChatSession] = [
@@ -1692,6 +1697,18 @@ final class OfficeStore: ObservableObject {
     @Published var isLoadingOlderMessages: Bool = false
     @Published var loadedHTMLArtifacts: [String: String] = [:]
     @Published var archivedSessionsCount: Int = 0
+    // 승인 대기 상태(ApprovalBar.swift). 카드마다 지금 보여 줄 상태를 담는다.
+    @Published var approvalViews: [ApprovalView] = []
+    @Published var approvalFocus: ApprovalFocus? = nil
+    var approvalPresses: [String: ApprovalPress] = [:]
+    var approvalHistory: [ApprovalMessage] = []
+    var approvalHistoryCursor: Int? = nil
+    var approvalHistoryPages: Int = 0
+    var approvalHistoryComplete: Bool = false
+    var approvalHistoryLoading: Bool = false
+    var approvalHistoryRun: Int = 0
+    /// 어느 기기에서든 마지막으로 연 세션
+    @Published var remoteSession: RemoteSession? = nil
     private var notifiedItemIDs: Set<String> = []
     private var hasHydratedNotifications: Bool = false
 
@@ -1705,7 +1722,7 @@ final class OfficeStore: ObservableObject {
     private var sseConnected: Bool = false
     private var lastFeedETag: String? = nil
     private static let feedPageSize: Int = 60
-    private var feedOldestSeq: Int? = nil
+    private(set) var feedOldestSeq: Int? = nil
     private var feedNewestSeq: Int? = nil
     private var feedLastClearedBeforeSeq: Int = 0
     private var ackSentIDs: Set<String> = []  // 증분 피드는 읽음 표시를 돌려주지 않으므로 보낸 것을 기억한다
@@ -1772,7 +1789,7 @@ final class OfficeStore: ObservableObject {
                 }
                 succeeded += 1
             } catch {
-                lastErr = error.localizedDescription
+                lastErr = RelayErrorText.message(for: error)
             }
         }
         if succeeded > 0 {
@@ -2237,6 +2254,7 @@ final class OfficeStore: ObservableObject {
     }
 
     private func resetFeedPaginationCursors() {
+        resetApprovalState()
         lastFeedETag = nil
         feedOldestSeq = nil
         feedNewestSeq = nil
@@ -2684,8 +2702,8 @@ final class OfficeStore: ObservableObject {
         composerState.draft = existingMention + tag + remainder.trimmingCharacters(in: .whitespaces)
     }
 
-    func sendQuickBridgeAction(agentSource: String, command: String, bannerText: String) async {
-        guard !isSending else { return }
+    func sendQuickBridgeAction(agentSource: String, command: String, bannerText: String) async -> Bool {
+        guard !isSending else { return false }
         let mention = (agentSource == "antigravity") ? "@Antigravity" : "@Claude"
         let text = "\(mention) \(command)"
         isSending = true
@@ -2708,8 +2726,10 @@ final class OfficeStore: ObservableObject {
             _ = try await performData(req)
             showBanner(bannerText)
             await refreshFeed()
+            return true
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
+            return false
         }
     }
 
@@ -3027,7 +3047,7 @@ final class OfficeStore: ObservableObject {
             showBanner(cleaned.isEmpty ? "구글 아이디 기본 호칭(\(call))으로 초기화했습니다." : "닉네임을 '\(ownerDisplayName)'(호칭: \(call))으로 저장했습니다.")
             await refreshFeed()
         } catch {
-            errorMessage = "닉네임 저장 실패: \(error.localizedDescription)"
+            errorMessage = "닉네임 저장 실패: \(RelayErrorText.message(for: error))"
         }
     }
 
@@ -3042,11 +3062,14 @@ final class OfficeStore: ObservableObject {
         resetFeedPaginationCursors()
         hasHydratedNotifications = false
         if changed {
+            activeMeetings = []  // 남겨 두면 다음에 보낸 글이 앞 세션의 회의로 들어간다
             hasLoadedFeedOnce = false
             if !hydrateFeedFromSnapshot(for: target) {
                 rebuildArtifactCaches(for: [])
                 items = []
             }
+        } else {
+            refreshApprovals()
         }
         Task { await refreshFeed() }
     }
@@ -3064,13 +3087,13 @@ final class OfficeStore: ObservableObject {
                 self.sessions = list
             }
             if let created = decoded.session {
-                selectSession(created.id)
+                openSession(created.id)
                 showBanner("새 세션을 만들었습니다.")
             } else {
                 await refreshFeed()
             }
         } catch {
-            let msg = error.localizedDescription
+            let msg = RelayErrorText.message(for: error)
             if msg.contains("Not Found") || msg.contains("404") {
                 errorMessage = "릴레이 서버(Render)에 세션 API가 아직 배포되지 않았습니다. Render에서 Deploy latest commit을 한 번 눌러주세요."
             } else {
@@ -3105,7 +3128,7 @@ final class OfficeStore: ObservableObject {
             showRenameSession = false
             showBanner("세션 이름을 변경했습니다.")
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3149,7 +3172,7 @@ final class OfficeStore: ObservableObject {
                 showBanner("'\(sess.title)' 세션을 삭제했습니다.")
             }
         } catch {
-            let msg = error.localizedDescription
+            let msg = RelayErrorText.message(for: error)
             if msg.contains("Not Found") || msg.contains("404") {
                 errorMessage = "릴레이 서버(Render)에 세션 API가 아직 배포되지 않았습니다. Render에서 Deploy latest commit을 한 번 눌러주세요."
             } else {
@@ -3183,6 +3206,7 @@ final class OfficeStore: ObservableObject {
                     if !self.hasLoadedFeedOnce { self.hasLoadedFeedOnce = true }
                     if self.errorMessage != nil { self.errorMessage = nil }
                     self.reportFeedHealthSuccess()
+                    Task { await self.loadApprovalHistory() }
                     return
                 }
                 if http.statusCode == 401 {
@@ -3222,12 +3246,20 @@ final class OfficeStore: ObservableObject {
                 if self.sessions != list {
                     self.sessions = list
                 }
-                if requestedSid != "default", !list.contains(where: { sess in sess.id == requestedSid }) {
-                    // 보던 세션이 사라졌다. 받은 대화는 그 세션 것이므로 버리고 기본 회의실을 새로 받는다.
+                if !list.contains(where: { sess in sess.id == requestedSid }) {
+                    // 보던 세션이 사라졌다. 기본 회의실도 지워졌을 수 있으므로 목록에 있는 첫 세션을 새로 받는다.
                     self.dropFeedSnapshot(for: requestedSid)
-                    self.selectSession("default")
+                    let wasInUse = requestedSid != "default" || !self.items.isEmpty
+                        || !self.composerState.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    self.selectSession(list[0].id)
+                    if wasInUse {
+                        self.showBanner("보던 세션이 목록에서 없어져 '\(list[0].title)'(으)로 옮겼습니다.")
+                    }
                     return
                 }
+            }
+            if self.remoteSession != decoded.active_session {
+                self.remoteSession = decoded.active_session
             }
             if let archivedCnt = decoded.archived_sessions_count, self.archivedSessionsCount != archivedCnt {
                 self.archivedSessionsCount = archivedCnt
@@ -3340,6 +3372,8 @@ final class OfficeStore: ObservableObject {
                 self.errorMessage = nil
             }
             self.reportFeedHealthSuccess()
+            self.refreshApprovals()
+            Task { await self.loadApprovalHistory() }
 
             let unacked = self.items
                 .filter { $0.acked != true && $0.status == "done" && !self.ackSentIDs.contains($0.id) }
@@ -3354,8 +3388,8 @@ final class OfficeStore: ObservableObject {
             }
         } catch {
             guard requestedKey == self.apiKey else { return }
-            self.errorMessage = error.localizedDescription
-            self.reportFeedHealthFailure(error.localizedDescription)
+            self.errorMessage = RelayErrorText.message(for: error)
+            self.reportFeedHealthFailure(RelayErrorText.message(for: error))
         }
     }
 
@@ -3398,7 +3432,7 @@ final class OfficeStore: ObservableObject {
                 }
             }
         } catch {
-            self.errorMessage = "이전 대화 불러오기 실패: \(error.localizedDescription)"
+            self.errorMessage = "이전 대화 불러오기 실패: \(RelayErrorText.message(for: error))"
         }
     }
 
@@ -3516,7 +3550,7 @@ final class OfficeStore: ObservableObject {
             await refreshFeed()
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
             return false
         }
     }
@@ -3533,7 +3567,7 @@ final class OfficeStore: ObservableObject {
             showBanner("회의를 4턴 연장했습니다.")
             await refreshFeed()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3549,7 +3583,7 @@ final class OfficeStore: ObservableObject {
             showBanner("진행 중인 회의를 종료했습니다.")
             await refreshFeed()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3560,7 +3594,7 @@ final class OfficeStore: ObservableObject {
             showBanner("대화 요약을 요청했습니다.")
             await refreshFeed()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3577,7 +3611,7 @@ final class OfficeStore: ObservableObject {
             showBanner("화면을 비웠습니다. (원본 기록은 서버에 보존됩니다)")
             await refreshFeed()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3597,7 +3631,7 @@ final class OfficeStore: ObservableObject {
             newAgendaTitle = ""
             await refreshFeed()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3617,7 +3651,7 @@ final class OfficeStore: ObservableObject {
             _ = try await performData(req)
             await refreshFeed()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3632,7 +3666,7 @@ final class OfficeStore: ObservableObject {
             if selectedAgendaID == agenda.id { selectedAgendaID = nil }
             await refreshFeed()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = RelayErrorText.message(for: error)
         }
     }
 
@@ -3683,7 +3717,7 @@ final class OfficeStore: ObservableObject {
             pendingAttachments.append(PendingAttachment(id: uploaded.id, filename: uploaded.filename ?? filename))
             showBanner("첨부 완료: \(uploaded.filename ?? filename)")
         } catch {
-            errorMessage = "첨부 실패: \(error.localizedDescription)"
+            errorMessage = "첨부 실패: \(RelayErrorText.message(for: error))"
         }
     }
 
@@ -4808,7 +4842,7 @@ struct MessageRowView: View {
                     }
 
                     if !isOwner && !isPending && (item.source == "claude" || item.source == "antigravity") {
-                        BridgeActionRowView(agentSource: item.source, cleanedText: cleanedText)
+                        BridgeActionRowView(item: item)
                     }
 
                     if !codeArtifacts.isEmpty {
@@ -5983,7 +6017,7 @@ struct SessionSidebarView: View {
         let count = sess.message_count ?? 0
         return HStack(spacing: 6) {
             Button {
-                store.selectSession(sess.id)
+                store.openSession(sess.id)
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sess.title)
@@ -6532,6 +6566,9 @@ struct ContentView: View {
                     .padding(.vertical, 6)
                 }
             }
+
+            SessionMoveBarView()
+            ApprovalBarView()
 
             if !store.statusBanner.isEmpty {
                 HStack(spacing: 8) {
@@ -7707,150 +7744,6 @@ struct AgentConnectionSheet: View {
 }
 
 // MARK: - App Entry Point
-
-struct BridgeActionRowView: View {
-    @EnvironmentObject var store: OfficeStore
-    let agentSource: String
-    let cleanedText: String
-
-    private var actionKind: String? {
-        if cleanedText.contains("로컬 작업 승인 대기") { return "work" }
-        if cleanedText.contains("PR 올리기 대기") { return "publish" }
-        if cleanedText.contains("PR 머지 대기") { return "merge" }
-        return nil
-    }
-
-    var body: some View {
-        if let kind = actionKind {
-            let mention = (agentSource == "antigravity") ? "@Antigravity" : "@Claude"
-            HStack(spacing: 8) {
-                if kind == "work" {
-                    Button {
-                        Task {
-                            await store.sendQuickBridgeAction(
-                                agentSource: agentSource,
-                                command: "승인",
-                                bannerText: "\(mention) 로컬 작업을 승인해 바로 실행을 요청했습니다"
-                            )
-                        }
-                    } label: {
-                        Label("승인 · 바로 실행", systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.green.opacity(0.16), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.green.opacity(0.42), lineWidth: 1))
-                            .foregroundStyle(Color.green)
-                    }
-                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
-                    .disabled(store.isSending)
-
-                    Button {
-                        Task {
-                            await store.sendQuickBridgeAction(
-                                agentSource: agentSource,
-                                command: "취소",
-                                bannerText: "\(mention) 대기 중인 작업을 취소했습니다"
-                            )
-                        }
-                    } label: {
-                        Text("취소")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
-                    .disabled(store.isSending)
-                } else if kind == "publish" {
-                    Button {
-                        Task {
-                            await store.sendQuickBridgeAction(
-                                agentSource: agentSource,
-                                command: "올려",
-                                bannerText: "\(mention) 변경 사항 커밋·푸시 및 PR 생성을 요청했습니다"
-                            )
-                        }
-                    } label: {
-                        Label("PR 올리기", systemImage: "arrow.up.circle.fill")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.indigo.opacity(0.16), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.indigo.opacity(0.42), lineWidth: 1))
-                            .foregroundStyle(Color.indigo)
-                    }
-                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
-                    .disabled(store.isSending)
-
-                    Button {
-                        Task {
-                            await store.sendQuickBridgeAction(
-                                agentSource: agentSource,
-                                command: "유지",
-                                bannerText: "\(mention) 변경 사항을 로컬 브랜치에만 유지합니다"
-                            )
-                        }
-                    } label: {
-                        Text("로컬 유지")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
-                    .disabled(store.isSending)
-                } else if kind == "merge" {
-                    Button {
-                        Task {
-                            await store.sendQuickBridgeAction(
-                                agentSource: agentSource,
-                                command: "머지",
-                                bannerText: "\(mention) PR 머지 및 로컬 main 동기화를 요청했습니다"
-                            )
-                        }
-                    } label: {
-                        Label("PR 머지", systemImage: "arrow.triangle.merge")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color.green.opacity(0.16), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.green.opacity(0.42), lineWidth: 1))
-                            .foregroundStyle(Color.green)
-                    }
-                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
-                    .disabled(store.isSending)
-
-                    Button {
-                        Task {
-                            await store.sendQuickBridgeAction(
-                                agentSource: agentSource,
-                                command: "유지",
-                                bannerText: "\(mention) PR은 열린 상태로 두겠습니다"
-                            )
-                        }
-                    } label: {
-                        Text("나중에")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(SnappyPressButtonStyle(scale: 0.95))
-                    .disabled(store.isSending)
-                }
-            }
-            .padding(.top, 2)
-        }
-    }
-}
-
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
