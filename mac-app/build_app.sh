@@ -8,7 +8,22 @@ APP_VERSION="${AI_OFFICE_APP_VERSION:-$(date +%Y.%m.%d-%H%M)}"
 # 실행 파일 이름은 영문으로 둔다. 한글 이름이면 codesign이 비정상 종료해 서명이 깨진 앱이 만들어진다.
 EXEC_NAME="AIOffice"
 BIN_OUT="$APP_DIR/Contents/MacOS/$EXEC_NAME"
-ICON_URL="http://localhost:8080/apple-touch-icon.png"
+
+# 앱 안에 넣을 주소: 환경변수 > ~/.config/ai-office 파일 > localhost.
+# 설정 파일이 없는 다른 맥도 이 주소로 붙으므로, 나눠 줄 앱은 실제 주소로 빌드해야 한다.
+app_url() {
+  local value="$1" file="${AI_OFFICE_CONFIG_DIR:-$HOME/.config/ai-office}/$2"
+  if [ -z "$value" ] && [ -r "$file" ]; then value="$(tr -d '[:space:]' < "$file")"; fi
+  value="${value:-$3}"
+  if ! [[ "$value" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$ ]]; then
+    echo "오류: $2 주소 형식이 올바르지 않습니다." >&2
+    return 1
+  fi
+  printf '%s' "${value%/}"
+}
+RELAY_URL="$(app_url "${AI_OFFICE_RELAY_URL:-}" relay_url http://localhost:8000)"
+WEB_URL="$(app_url "${AI_OFFICE_WEB_URL:-}" web_url http://localhost:8080)/"
+ICON_URL="${WEB_URL}apple-touch-icon.png"
 
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "오류: swiftc가 설치되어 있지 않습니다. 터미널에서 'xcode-select --install'을 먼저 실행해 주세요." >&2
@@ -125,6 +140,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>$APP_VERSION</string>
   <key>CFBundleShortVersionString</key>
   <string>$APP_VERSION</string>
+  <key>AIOfficeRelayURL</key>
+  <string>$RELAY_URL</string>
+  <key>AIOfficeWebURL</key>
+  <string>$WEB_URL</string>
   <key>CFBundleExecutable</key>
   <string>$EXEC_NAME</string>
   <key>CFBundlePackageType</key>

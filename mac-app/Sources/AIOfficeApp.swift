@@ -749,7 +749,14 @@ struct MentionCandidate: Identifiable, Equatable {
 }
 
 enum OfficeCatalog {
-    static let defaultRelayURL = "http://localhost:8000"
+    /// build_app.sh가 앱 안(Info.plist)에 넣은 주소. 설정 파일이 없는 다른 맥에서도 같은 릴레이에 붙게 한다.
+    static let defaultRelayURL = builtInURL("AIOfficeRelayURL") ?? "http://localhost:8000"
+    static let webURL = builtInURL("AIOfficeWebURL") ?? "http://localhost:8080/"
+
+    private static func builtInURL(_ key: String) -> String? {
+        let value = (Bundle.main.object(forInfoDictionaryKey: key) as? String) ?? ""
+        return value.isEmpty ? nil : value
+    }
 
     static let agents: [AgentInfo] = [
         AgentInfo(id: "muse", displayName: "뮤즈", isCore: true, accent: Color(red: 0.54, green: 0.36, blue: 0.90)),
@@ -2292,17 +2299,20 @@ final class OfficeStore: ObservableObject {
             .appendingPathComponent(".config/ai-office/api_key")
     }
 
-    private static var toolsDirURL: URL {
-        let envDir = ProcessInfo.processInfo.environment["AI_OFFICE_TOOLS_DIR"]
-        if let envDir, !envDir.isEmpty {
-            return URL(fileURLWithPath: envDir)
+    /// 이 맥의 도움 스크립트 위치. 폴러는 이 저장소(worker/), 개인용 일일 저장은 claude-config에 있다.
+    /// 어디에도 없으면 첫 후보를 돌려줘 안내 문구에 쓴다.
+    private static func toolPath(_ name: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var dirs = [home.appendingPathComponent("ai-office/worker"), home.appendingPathComponent("claude-config/tools/ai-office")]
+        if let envDir = ProcessInfo.processInfo.environment["AI_OFFICE_TOOLS_DIR"], !envDir.isEmpty {
+            dirs = [URL(fileURLWithPath: envDir)]
         }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("claude-config/tools/ai-office")
+        let paths = dirs.map { $0.appendingPathComponent(name).path }
+        return paths.first { FileManager.default.fileExists(atPath: $0) } ?? paths[0]
     }
 
     init() {
-        // 릴레이 주소: 환경변수 > ~/.config/ai-office/relay_url 파일 > 기본값(localhost).
+        // 릴레이 주소: 환경변수 > ~/.config/ai-office/relay_url 파일 > 빌드할 때 앱에 넣은 주소 > localhost.
         // 직접 빌드한 앱도 같은 주소로 붙게, 소스에 개인 주소를 넣지 않고 파일로 둔다.
         let envURL = ProcessInfo.processInfo.environment["AI_OFFICE_RELAY_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fileURL = (try? String(contentsOf: FileManager.default.homeDirectoryForCurrentUser
@@ -3752,7 +3762,7 @@ final class OfficeStore: ObservableObject {
         isPollingNow = true
         defer { isPollingNow = false }
 
-        let script = Self.toolsDirURL.appendingPathComponent("poller.py").path
+        let script = Self.toolPath("poller.py")
         guard FileManager.default.fileExists(atPath: script) else {
             errorMessage = "poller.py를 찾을 수 없습니다: \(script)"
             return
@@ -3775,7 +3785,7 @@ final class OfficeStore: ObservableObject {
         isArchiving = true
         defer { isArchiving = false }
 
-        let script = Self.toolsDirURL.appendingPathComponent("archive_daily.py").path
+        let script = Self.toolPath("archive_daily.py")
         if FileManager.default.fileExists(atPath: script) {
             showBanner("Vault · Google Drive 일일 정리 저장 중…")
             let exitCode = await runLocalPython(args: [script])

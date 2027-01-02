@@ -30,7 +30,7 @@ private struct AdminErrorDetail: Codable {
 }
 
 extension OfficeStore {
-    static let familyInviteWebURL = "http://localhost:8080/"
+    static let familyInviteWebURL = OfficeCatalog.webURL
 
     func loadAdminInvitedRooms() async {
         guard !hasEmptyAPIKey else {

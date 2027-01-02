@@ -24,12 +24,12 @@ NOTES=""
 
 usage() {
   cat <<'HELP'
-사용법: bash publish_to_oracle.sh [옵션]
+사용법: bash publish_to_relay.sh [옵션]
   --version <버전>   버전 문자열 (기본: YYYY.MM.DD-HHMM)
   --notes <설명>     사용자에게 보일 한 줄 변경사항 (기본: 최신 기능 및 버그 수정)
   --skip-build       이미 빌드된 .app을 그대로 압축·업로드
   --dry-run          실제 빌드·업로드 없이 단계만 미리보기
-환경변수: AI_OFFICE_RELAY_URL, AI_OFFICE_APP_DIR, AI_OFFICE_KEY_FILE
+환경변수: AI_OFFICE_RELAY_URL, AI_OFFICE_WEB_URL, AI_OFFICE_APP_DIR, AI_OFFICE_KEY_FILE
 HELP
 }
 
@@ -70,7 +70,7 @@ if [ -z "$API_KEY" ]; then
 fi
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  AI_OFFICE_APP_VERSION="$VERSION" AI_OFFICE_APP_DIR="$APP_DIR" bash "$BUILD_SH"
+  AI_OFFICE_RELAY_URL="$RELAY_URL" AI_OFFICE_APP_VERSION="$VERSION" AI_OFFICE_APP_DIR="$APP_DIR" bash "$BUILD_SH"
 fi
 
 if [ ! -f "$APP_DIR/Contents/Info.plist" ]; then
@@ -82,6 +82,23 @@ if [ -n "$BUILT_VER" ] && [ "$BUILT_VER" != "$VERSION" ]; then
   echo "오류: 앱 버전($BUILT_VER)과 올릴 버전($VERSION)이 달라요. 받는 쪽에서 업데이트가 거부됩니다." >&2
   exit 1
 fi
+
+# 설정 파일이 없는 맥은 앱에 들어 있는 주소로 붙는다. 다른 주소가 든 앱을 나눠 주면 그 맥의 연결이 끊긴다.
+BUILT_RELAY="$(/usr/libexec/PlistBuddy -c 'Print :AIOfficeRelayURL' "$APP_DIR/Contents/Info.plist" 2>/dev/null || true)"
+if [ "$BUILT_RELAY" != "$RELAY_URL" ]; then
+  echo "오류: 앱에 든 릴레이 주소(${BUILT_RELAY:-없음})가 올릴 릴레이($RELAY_URL)와 달라요. --skip-build 없이 다시 실행해 주세요." >&2
+  exit 1
+fi
+
+BUILT_WEB="$(/usr/libexec/PlistBuddy -c 'Print :AIOfficeWebURL' "$APP_DIR/Contents/Info.plist" 2>/dev/null || true)"
+case "$RELAY_URL" in
+  http://localhost*|http://127.0.0.1*) ;;
+  *) case "$BUILT_WEB" in
+       ""|http://localhost*|http://127.0.0.1*)
+         echo "오류: 초대 안내에 쓸 웹앱 주소가 없어요. AI_OFFICE_WEB_URL이나 ~/.config/ai-office/web_url에 적고 다시 빌드해 주세요." >&2
+         exit 1 ;;
+     esac ;;
+esac
 
 if command -v codesign >/dev/null 2>&1 && ! codesign --verify --deep --strict "$APP_DIR"; then
   echo "오류: 앱 서명이 올바르지 않아 업로드를 중단했습니다. --skip-build 없이 다시 빌드해 주세요." >&2

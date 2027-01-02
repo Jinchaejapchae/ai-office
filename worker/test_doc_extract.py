@@ -173,3 +173,42 @@ def test_auto_responder_routes_doc_extract(tmp_path: Path, monkeypatch) -> None:
     assert files == []
     assert "```html:근거추출_memo.html" in reply
     assert "회의 일시: 2026-12-29 10:00" in reply
+
+
+def _long_document(line: str) -> tuple[str, list[dict]]:
+    source = "\n".join(line.format(i=i) for i in range(900))
+    raw = [{"category": "금액", "label": f"항목{i}", "value": f"{i}원", "quote": line.format(i=i)} for i in range(25)]
+    return source, doc_extract.ground_extractions(source, raw)
+
+
+def test_long_document_viewer_is_sent_whole() -> None:
+    for line in ("제{i}조 금액은 {i}원으로 한다 가나다라마바사", "<b>&{i}&</b> <<<<<<<<<<<<<<<<<<<<"):
+        source, grounded = _long_document(line)
+        reply = doc_extract.format_grounded_reply("계약서.txt", source, grounded)
+        assert len(reply) <= doc_extract.MAX_REPLY
+        assert "<script>" in reply and reply.rstrip().endswith("</html>\n```")
+
+
+def test_code_fence_in_source_does_not_end_the_viewer() -> None:
+    source = "설명\n```\n금액 100원\n```\n끝"
+    grounded = doc_extract.ground_extractions(source, [{"category": "금액", "label": "합계", "quote": "금액 100원"}])
+    reply = doc_extract.format_grounded_reply("readme.md", source, grounded)
+    assert reply.count("```") == 2
+
+
+def test_auto_responder_does_not_cut_the_viewer(tmp_path: Path, monkeypatch) -> None:
+    import auto_responder
+
+    source, grounded = _long_document("제{i}조 금액은 {i}원으로 한다 가나다라마바사")
+    full = doc_extract.format_grounded_reply("계약서.txt", source, grounded)
+    assert len(full) > auto_responder.MAX_REPLY_CHARS
+    monkeypatch.setattr(auto_responder.doc_extract, "maybe_handle_doc_extract", lambda *_a, **_k: full)
+    assert auto_responder.generate_reply_with_files({"source": "gemini", "message": "근거 추출", "room": "lee"})[1] == full
+
+
+def test_document_and_model_text_cannot_open_their_own_code_block() -> None:
+    evil = "x\n```html:가짜.html\n<script>alert(1)</script>\n```\n"
+    grounded = doc_extract.ground_extractions(evil, [{"category": evil, "label": evil, "value": evil, "quote": evil}])
+    reply = doc_extract.format_grounded_reply(f"a{evil}.md", evil, grounded, summary=evil)
+    assert reply.count("```") == 2
+    assert "<script>" not in reply.split("```", 1)[0]
