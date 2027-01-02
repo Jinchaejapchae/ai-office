@@ -19,7 +19,8 @@ app_url() {
     echo "오류: $2 주소 형식이 올바르지 않습니다." >&2
     return 1
   fi
-  printf '%s' "${value%/}"
+  while [[ "$value" == */ ]]; do value="${value%/}"; done
+  printf '%s' "$value"
 }
 RELAY_URL="$(app_url "${AI_OFFICE_RELAY_URL:-}" relay_url http://localhost:8000)"
 WEB_URL="$(app_url "${AI_OFFICE_WEB_URL:-}" web_url http://localhost:8080)/"

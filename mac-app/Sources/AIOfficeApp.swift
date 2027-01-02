@@ -3848,7 +3848,8 @@ final class OfficeStore: ObservableObject {
     }
 
     private func runLocalPython(args: [String]) async -> Int32 {
-        await withCheckedContinuation { continuation in
+        let relay = relayURL  // 도움 스크립트도 이 앱과 같은 릴레이에만 키를 보내게 한다
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -3856,6 +3857,7 @@ final class OfficeStore: ObservableObject {
                 var env = ProcessInfo.processInfo.environment
                 let home = FileManager.default.homeDirectoryForCurrentUser.path
                 env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(home)/.local/bin:\(home)/.antigravity/antigravity/bin:\(home)/.npm-global/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                env["AI_OFFICE_RELAY_URL"] = relay
                 proc.environment = env
                 proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = FileHandle.nullDevice

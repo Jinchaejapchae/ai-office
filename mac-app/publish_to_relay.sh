@@ -8,13 +8,18 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_SH="$SCRIPT_DIR/build_app.sh"
 APP_DIR="${AI_OFFICE_APP_DIR:-$HOME/Applications/AI 비서실.app}"
-RELAY_URL_FILE="${AI_OFFICE_RELAY_URL_FILE:-$HOME/.config/ai-office/relay_url}"
+RELAY_URL_FILE="${AI_OFFICE_RELAY_URL_FILE:-${AI_OFFICE_CONFIG_DIR:-$HOME/.config/ai-office}/relay_url}"
 RELAY_URL="${AI_OFFICE_RELAY_URL:-}"
 if [ -z "$RELAY_URL" ] && [ -r "$RELAY_URL_FILE" ]; then
   RELAY_URL="$(tr -d '\r\n' < "$RELAY_URL_FILE")"
 fi
 [ -n "$RELAY_URL" ] || RELAY_URL="http://localhost:8000"
-RELAY_URL="${RELAY_URL%/}"
+while [[ "$RELAY_URL" == */ ]]; do RELAY_URL="${RELAY_URL%/}"; done
+WEB_URL_FILE="${AI_OFFICE_CONFIG_DIR:-$HOME/.config/ai-office}/web_url"
+WEB_URL="${AI_OFFICE_WEB_URL:-}"
+if [ -z "$WEB_URL" ] && [ -r "$WEB_URL_FILE" ]; then
+  WEB_URL="$(tr -d '[:space:]' < "$WEB_URL_FILE")"
+fi
 KEY_FILE="${AI_OFFICE_KEY_FILE:-$HOME/.config/ai-office/api_key}"
 
 DRY_RUN=0
@@ -69,8 +74,19 @@ if [ -z "$API_KEY" ]; then
   exit 1
 fi
 
+# 초대 안내에 웹앱 주소가 들어간다. 지금 앱을 바꾸기 전에 먼저 확인한다.
+check_web_url() {
+  case "$RELAY_URL" in http://localhost*|http://127.0.0.1*) return 0 ;; esac
+  case "$1" in
+    ""|http://localhost*|http://127.0.0.1*)
+      echo "오류: 초대 안내에 쓸 웹앱 주소가 없어요. AI_OFFICE_WEB_URL이나 $WEB_URL_FILE 에 적고 다시 실행해 주세요." >&2
+      exit 1 ;;
+  esac
+}
+
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  AI_OFFICE_RELAY_URL="$RELAY_URL" AI_OFFICE_APP_VERSION="$VERSION" AI_OFFICE_APP_DIR="$APP_DIR" bash "$BUILD_SH"
+  check_web_url "$WEB_URL"
+  AI_OFFICE_RELAY_URL="$RELAY_URL" AI_OFFICE_WEB_URL="$WEB_URL" AI_OFFICE_APP_VERSION="$VERSION" AI_OFFICE_APP_DIR="$APP_DIR" bash "$BUILD_SH"
 fi
 
 if [ ! -f "$APP_DIR/Contents/Info.plist" ]; then
@@ -91,14 +107,7 @@ if [ "$BUILT_RELAY" != "$RELAY_URL" ]; then
 fi
 
 BUILT_WEB="$(/usr/libexec/PlistBuddy -c 'Print :AIOfficeWebURL' "$APP_DIR/Contents/Info.plist" 2>/dev/null || true)"
-case "$RELAY_URL" in
-  http://localhost*|http://127.0.0.1*) ;;
-  *) case "$BUILT_WEB" in
-       ""|http://localhost*|http://127.0.0.1*)
-         echo "오류: 초대 안내에 쓸 웹앱 주소가 없어요. AI_OFFICE_WEB_URL이나 ~/.config/ai-office/web_url에 적고 다시 빌드해 주세요." >&2
-         exit 1 ;;
-     esac ;;
-esac
+check_web_url "$BUILT_WEB"
 
 if command -v codesign >/dev/null 2>&1 && ! codesign --verify --deep --strict "$APP_DIR"; then
   echo "오류: 앱 서명이 올바르지 않아 업로드를 중단했습니다. --skip-build 없이 다시 빌드해 주세요." >&2

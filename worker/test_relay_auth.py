@@ -107,3 +107,14 @@ def test_key_reaches_only_the_relay(tmp_path):
         outside.shutdown()
     assert relay.seen == {p: [KEY, KEY] for p in ("/file", "/to-self", "/moved", "/to-outside")}
     assert outside.seen == {p: [None, None] for p in ("/redirected", "/direct", "/userinfo")}
+
+
+def test_default_relay_comes_from_env_then_file_then_localhost(monkeypatch, tmp_path):
+    import poller
+
+    monkeypatch.delenv("AI_OFFICE_RELAY_URL", raising=False)
+    assert poller._default_relay_url(tmp_path) == "http://localhost:8000"
+    (tmp_path / "relay_url").write_text("https://relay.example.com/\n", encoding="utf-8")
+    assert poller._default_relay_url(tmp_path) == "https://relay.example.com"
+    monkeypatch.setenv("AI_OFFICE_RELAY_URL", "https://other.example.com/")
+    assert poller._default_relay_url(tmp_path) == "https://other.example.com"

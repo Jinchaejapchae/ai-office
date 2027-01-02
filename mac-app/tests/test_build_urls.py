@@ -71,6 +71,14 @@ def test_publish_refuses_an_app_built_for_another_relay(tmp_path):
 def test_publish_refuses_a_shared_app_without_a_web_address(tmp_path):
     env = _env(tmp_path, AI_OFFICE_API_KEY="test-key", AI_OFFICE_NO_OPEN="1", AI_OFFICE_RELAY_URL="https://relay.example.com")
     r = _run("publish_to_relay.sh", env)
-    assert r.returncode == 1 and "웹앱 주소" in r.stderr and "업로드 중" not in r.stdout
-    r = _run("publish_to_relay.sh", {**env, "AI_OFFICE_WEB_URL": "https://web.example.com/"})
+    assert r.returncode == 1 and "웹앱 주소" in r.stderr
+    assert not (tmp_path / "Test.app").exists()  # checked before the current app is replaced
+    r = _run("publish_to_relay.sh", {**env, "AI_OFFICE_WEB_URL": "https://web.example.com/",
+                                     "AI_OFFICE_RELAY_URL": "https://relay.example.com//"})
     assert "업로드 중" in r.stdout  # the fake curl then fails, so nothing leaves this computer
+
+
+def test_local_scripts_get_the_relay_of_this_app():
+    src = (ROOT / "Sources/AIOfficeApp.swift").read_text(encoding="utf-8")
+    body = src.split("func runLocalPython(", 1)[1].split("proc.run()", 1)[0]
+    assert "let relay = relayURL" in body and 'env["AI_OFFICE_RELAY_URL"] = relay' in body

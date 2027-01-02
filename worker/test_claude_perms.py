@@ -44,7 +44,14 @@ def test_chat_reads_only_connected_folders_and_cannot_fetch(monkeypatch, tmp_pat
         assert _flag(cmd, "--allowedTools") == ["WebSearch"]
         denied = _flag(cmd, "--disallowedTools")
         assert {"Bash", "Edit", "Write", "NotebookEdit", "WebFetch"} <= set(denied)
-        assert "Read(//**/.config/ai-office/**)" in denied
+        assert {
+            "Read(//**/.config/ai-office/**)",
+            "Read(//**/.ssh/**)",
+            "Read(//**/vault/**)",
+            "Read(//**/.env)",
+            "Read(//**/.aws/**)",
+            "Read(//**/.config/gh/**)",
+        } <= set(denied)
     assert str(tmp_path) in _chat_commands(monkeypatch, tmp_path)[1]
 
 
