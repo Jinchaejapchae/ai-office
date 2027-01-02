@@ -981,6 +981,11 @@ def test_auto_responder_injects_active_skills_into_system_prompt():
     assert "Context7" in prompt
     assert "lee님" not in prompt
 
+    # A full room (24 skills with the longest text) reaches the agent whole.
+    many = [{"name": f"스킬{i:02d}", "instructions": "가" * 499 + "끝"} for i in range(24)]
+    prompt = responder.system_prompt("claude", active_skills=many)
+    assert all(f"스킬{i:02d}: " in prompt for i in range(24)) and prompt.count("가끝") == 24
+
 
 def test_poller_syncs_session_attachments_and_reuses_cache(tmp_path, monkeypatch):
     downloads = []

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -163,3 +165,34 @@ def test_flow_nano_banana_curated_skill_and_prompt_budget(monkeypatch, tmp_path)
     pend = client.get("/api/chat/pending?source=antigravity", headers=admin_hdr).json()["items"]
     assert any(sk["id"] == "skill-flow-nano-banana" for sk in pend[0].get("active_skills", []))
 
+
+def test_added_skills_are_pinned_and_fit_the_prompt():
+    for skill_id in ("skill-creator", "skill-webapp-testing", "skill-systematic-debugging", "skill-web-design-guidelines"):
+        item = main._CURATED_BY_ID[skill_id]
+        assert re.search(r"/(tree|blob)/[0-9a-f]{40}/", item["source_url"]), skill_id
+        assert len(item["instructions"]) <= 500, skill_id  # the worker cuts the rest
+    assert sum("obra/superpowers" in item["source_url"] for item in main.CURATED_SKILLS_CATALOG) == 1
+
+
+def test_web_design_rules_copy_matches_the_pinned_original():
+    rules = Path(__file__).resolve().parents[2] / "skills" / "web-design-guidelines" / "command.md"
+    assert hashlib.sha256(rules.read_bytes()).hexdigest() == (
+        "d246b026f4f29b5823a9cc857f9edf3d2507002e055e32040cadeaf3b38e0234"
+    )
+
+
+def test_every_enabled_skill_is_active_and_curated_text_stays_current(monkeypatch, tmp_path):
+    _make_client(monkeypatch, tmp_path)
+    installed = [{**item, "enabled": True} for item in main.CURATED_SKILLS_CATALOG]
+    for rec in installed:
+        if rec["id"] == "skill-systematic-debugging":
+            rec["instructions"] = "예전 지침"
+    installed[0]["enabled"] = False
+    installed.append({"id": "gh-mine", "name": "Mine", "instructions": "설치 당시 내용", "enabled": True})
+    main.store.state["room_skills"]["lee"] = installed
+
+    active = {sk["id"]: sk["instructions"] for sk in main.room_active_skills("lee")}
+    assert len(active) == len(installed) - 1
+    assert installed[0]["id"] not in active
+    assert active["skill-systematic-debugging"] == main._CURATED_BY_ID["skill-systematic-debugging"]["instructions"]
+    assert active["gh-mine"] == "설치 당시 내용"

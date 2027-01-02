@@ -4317,7 +4317,7 @@ def download_latest_mac_release(_email: str = Depends(require_session_or_api_key
 # ---------------------------------------------------------------- GitHub 스킬 · MCP 스토어 (방별 관리)
 
 MAX_ROOM_SKILLS = 24
-MAX_ACTIVE_SKILLS_IN_PROMPT = 8
+MAX_ACTIVE_SKILLS_IN_PROMPT = MAX_ROOM_SKILLS  # every skill switched on must reach the agents
 MAX_SKILL_INSTRUCTIONS_LEN = 1200
 
 CURATED_SKILLS_CATALOG: list[dict] = [
@@ -4361,10 +4361,38 @@ CURATED_SKILLS_CATALOG: list[dict] = [
         "id": "skill-systematic-debugging",
         "kind": "skill",
         "category": "코딩 · 개발",
-        "name": "체계적 버그 진단 (Superpowers)",
-        "description": "추측 수정 금지 — 재현·근본 원인 추적·최소 변경 검증",
-        "source_url": "https://github.com/obra/superpowers",
-        "instructions": "버그·오류 해결 시 성급히 임시 패치를 제안하지 말고, (1) 증상과 정확한 재현 조건 정리 → (2) 가능한 근본 원인 2~3개 가설 수립 → (3) 확인 명령어/로그로 원인 확정 → (4) 최소 범위 수정안과 재발 방지 테스트 순으로 답한다.",
+        "name": "계획 · 버그 진단 · 검증 (Superpowers)",
+        "description": "작업 계획, 근본 원인 추적, 테스트 우선 수정, 완료 전 검증까지 한 흐름으로",
+        "source_url": "https://github.com/obra/superpowers/tree/522986dabe61efd8bee711a6ffe30df679cf6195/skills",
+        "instructions": "[계획] 큰 작업은 목적을 확인해 접근안 2~3개와 추천을 제시하고, 승인 후 파일별로 검증 가능한 작은 단계로 나눈다. 간단한 요청은 바로 한다. [버그] 임시 패치 대신 (1) 증상·재현 조건 정리 → (2) 근본 원인 가설 2~3개 → (3) 로그·명령으로 한 번에 하나씩 확인해 원인 확정 → (4) 실패하는 재발 방지 테스트를 먼저 쓰고 최소 범위로 수정한다. 3번 실패하면 구조부터 다시 본다. [검증] 완료라고 말하기 전에 확인 명령을 새로 실행해 결과를 근거로 적고, 실행하지 못했으면 그렇다고 밝힌다.",
+    },
+    {
+        "id": "skill-creator",
+        "kind": "skill",
+        "category": "코딩 · 개발",
+        "name": "스킬 만들기 · 개선 (Skill Creator)",
+        "description": "우리 방 전용 스킬 초안 작성, 시험, 피드백 반영",
+        "source_url": "https://github.com/anthropics/skills/tree/719bc4d770751e89b8937629f83a2f87bcdef070/skills/skill-creator",
+        "instructions": "새 스킬을 만들거나 고쳐 달라는 요청에는 (1) 목적·쓸 상황·출력 형식을 확인하고 (2) 이름, 무엇을 언제 하는지 담은 설명, 500자 이내 지시문으로 초안을 쓰고 (3) 실제로 쓸 법한 시험 문장 2~3개로 적용 전후를 비교하고 (4) 피드백을 반영해 다시 시험한다. 기존 스킬과 겹치면 새로 만들지 말고 합친다. 실행하지 않은 시험을 통과했다고 쓰지 않는다. 외부 스크립트가 필요하면 출처·라이선스·권한을 먼저 알리고 승인을 받는다.",
+    },
+    {
+        "id": "skill-webapp-testing",
+        "kind": "skill",
+        "category": "코딩 · 개발",
+        "name": "웹앱 화면 테스트 (Webapp Testing)",
+        "description": "실제 화면을 먼저 살핀 뒤 조작하고, 스크린샷과 콘솔 로그로 확인",
+        "source_url": "https://github.com/anthropics/skills/tree/719bc4d770751e89b8937629f83a2f87bcdef070/skills/webapp-testing",
+        "instructions": "웹앱 화면 테스트는 로컬·테스트 주소에서 Playwright로 한다. (1) 정적 HTML은 파일을 먼저 읽고, 동적 화면은 로딩이 끝난 뒤 스크린샷과 DOM을 살핀다 (2) 확인한 화면에서 버튼·입력창의 선택자를 찾는다 (3) 클릭·입력 후 결과, 콘솔 오류, 모바일 폭을 확인한다 (4) 재현 순서와 증거를 함께 적는다. 브라우저 도구가 없으면 테스트한 척하지 말고 실행할 스크립트를 제공한다. 실서비스에서 결제·삭제·발송 버튼은 누르지 않는다.",
+    },
+    {
+        "id": "skill-web-design-guidelines",
+        "kind": "skill",
+        "category": "디자인 · UI",
+        "name": "웹 UI 점검 (Web Design Guidelines)",
+        "description": "접근성·폼·모션·반응형·다크 모드 규칙으로 UI 코드 점검",
+        # Rules snapshot: skills/web-design-guidelines/command.md (pinned, never fetched at run time).
+        "source_url": "https://github.com/vercel-labs/web-interface-guidelines/blob/434b7f91364665f2f733b310ec54809bf8f37937/command.md",
+        "instructions": "UI 점검 요청에는 `파일:줄 - 문제 → 수정` 형식으로 답한다. ai-office 저장소를 열 수 있으면 skills/web-design-guidelines/command.md 사본을 기준으로 삼고 원격 규칙은 받지 않는다. 핵심: 아이콘 버튼 aria-label, 입력창 label, 키보드 조작과 focus-visible, 의미에 맞는 button/a, 이미지 alt·크기, prefers-reduced-motion, transition: all 금지, 확대·붙여넣기 차단 금지, 긴 글·빈 상태, safe-area, 다크 모드 color-scheme, 삭제 전 확인 또는 실행 취소.",
     },
     {
         "id": "skill-en-ko-translate",
@@ -4471,7 +4499,10 @@ def _room_skills_list(room: Optional[str]) -> list[dict]:
     norm = normalize_room(room)
     _ensure_state(store.state)
     raw = store.state["room_skills"].get(norm)
-    return list(raw) if isinstance(raw, list) else []
+    if not isinstance(raw, list):
+        return []
+    # Curated skills follow the reviewed catalog text, so an update needs no reinstall. GitHub ones keep their snapshot.
+    return [{**sk, **_CURATED_BY_ID.get(str(sk.get("id")), {})} if isinstance(sk, dict) else sk for sk in raw]
 
 
 def room_active_skills(room: Optional[str]) -> list[dict]:

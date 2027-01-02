@@ -122,12 +122,12 @@ def _is_primary_room(room: Any) -> bool:
     return norm in ("", "lee", "default")
 
 
-def _format_active_skills(active_skills: Any, max_chars: int = 3200) -> str:
+def _format_active_skills(active_skills: Any, max_chars: int = 14000) -> str:
     if not isinstance(active_skills, list) or not active_skills:
         return ""
     lines = ["\n[이 방에 설치된 활성 스킬 · MCP — 관련 요청 시 적극 활용]"]
     used = len(lines[0])
-    for sk in active_skills[:8]:
+    for sk in active_skills[:24]:  # the relay's MAX_ROOM_SKILLS
         if not isinstance(sk, dict):
             continue
         name = str(sk.get("name") or "").strip()
