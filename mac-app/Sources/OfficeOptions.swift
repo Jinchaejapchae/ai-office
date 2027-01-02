@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Store & Networking
+// MARK: - 고를 수 있는 설정과 입력 중인 내용
 
 struct ReplyDraft: Equatable {
     let id: String

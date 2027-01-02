@@ -27,6 +27,9 @@ jobs:
           curl -fsS --retry 20 --retry-delay 2 --retry-all-errors localhost:8080/healthz
           curl -fsS localhost:8000/healthz | grep -q sqlite
           curl -fsS localhost:8080/ | grep -q app.js
+          for src in $(curl -fsS localhost:8080/ | grep -oE 'src="[a-z/-]+\.js\?' | cut -d'"' -f2 | tr -d '?'); do
+            curl -fsS -o /dev/null "localhost:8080/$src"
+          done
           curl -fsS localhost:8080/config.js | grep -q 'RELAY_URL: ""'
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/chat/feed)" = 401
       - if: failure()

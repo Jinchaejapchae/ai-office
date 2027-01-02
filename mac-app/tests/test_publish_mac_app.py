@@ -163,7 +163,7 @@ def test_mac_math_typesetting_and_markdown_inline():
     assert r'("\\bullet", "•")' in main_swift
     assert r'("\\ ", " ")' in main_swift
     assert "MathFormatter.latexToAttributedString" in perf_swift
-    math_section = main_swift.split("enum MathFormatter")[1].split("struct MathEquationCardView")[0]
+    math_section = (ROOT / "Sources/MathFormatter.swift").read_text(encoding="utf-8")
     assert "matchesPattern(" in math_section
     assert "result.replaceSubrange(" not in math_section
     assert "out.replaceSubrange(" not in math_section

@@ -150,6 +150,7 @@ final class OfficeStore: ObservableObject {
     var notifiedItemIDs: Set<String> = []
     var hasHydratedNotifications: Bool = false
 
+    // 아래 값과 cached… 값은 OfficeStore+….swift에서만 쓴다. 화면에서는 읽거나 바꾸지 않는다.
     let relayURL: String
     var apiKey: String = ""
     let relayAuth: RelayAuth

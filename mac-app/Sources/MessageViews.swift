@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
-// MARK: - Views
+// MARK: - 말풍선과 카드
 
 @MainActor
 final class ImageLoader: ObservableObject {

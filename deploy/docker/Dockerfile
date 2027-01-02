@@ -8,6 +8,12 @@ VOLUME ["/data"]
 EXPOSE 8000
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 
+FROM nginx:1.27-alpine AS web-files
+COPY --from=web-src . /src
+RUN mkdir /site && cd /src \
+    && cp *.html *.js *.css *.svg *.png *.jpg *.webmanifest /site/ \
+    && if [ -d js ]; then cp -R js /site/; fi
+
 FROM nginx:1.27-alpine AS web
-COPY --from=web-src *.html *.js *.css *.svg *.png *.jpg *.webmanifest /usr/share/nginx/html/
+COPY --from=web-files /site/ /usr/share/nginx/html/
 COPY nginx.conf /etc/nginx/conf.d/default.conf
