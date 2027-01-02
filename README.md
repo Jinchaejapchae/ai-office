@@ -18,7 +18,7 @@
 - **리치 렌더링**: 표준 마크다운 표, 코드 카드(구문 강조 · 원클릭 복사), LaTeX 수식 조판(KaTeX / SwiftUI 네이티브 조판), 사진 전체화면 줌 뷰어
 - **격리된 로컬 작업 실행 (승인 기반)**: 영상/오디오 다운로드·편집(`yt-dlp`, `ffmpeg`), 문서/이미지 변환 등 로컬 도구 실행을 1클릭 승인 후 격리 작업 폴더(초대 방은 `systemd` 임시 계정 샌드박스)에서 안전하게 실행
 - **클라이언트 2종**:
-  - **웹앱 (`web/`)**: 빌드 과정 없는 순수 HTML/CSS/JS PWA (데스크톱 · iPhone 홈 화면 지원)
+  - **웹앱 ([`ai-office-web`](https://github.com/Jinchaejapchae/ai-office-web))**: 빌드 과정 없는 순수 HTML/CSS/JS PWA (데스크톱 · iPhone 홈 화면 지원)
   - **맥 네이티브 앱 (`mac-app/`)**: Xcode 프로젝트 없이 `swiftc` 한 줄로 빌드되는 macOS 14+ SwiftUI 앱 (한국어 메뉴바, 인앱 자동 업데이트)
 - **보너스 — 안 쓰는 안드로이드폰 24시간 홈 워커 (`android-worker/`)**: 구형 갤럭시/안드로이드폰(Termux)을 24시간 YouTube 다운로드 워커 + 개인 웹 대시보드/NAS로 활용 (`AGENTMESH-POC.md` 비교 분석 포함)
 
@@ -28,7 +28,7 @@
 
 ```mermaid
 flowchart LR
-  User["웹 PWA / iPhone / macOS SwiftUI 앱"] -->|HTTPS + SSE| Relay["relay/ (FastAPI 릴레이 서버)"]
+  User["웹 PWA / iPhone / macOS SwiftUI 앱"] -->|HTTPS + SSE| Relay["ai-office-relay (FastAPI 릴레이 서버)"]
   Relay <-->|Polling / API Key| Worker["worker/ (다중 AI 폴러 · 자동응답기)"]
   Worker --> Claude["Claude CLI"]
   Worker --> Gemini["Gemini API / CLI"]
@@ -42,10 +42,12 @@ flowchart LR
 
 ## 저장소 구조
 
-| 폴더 | 설명 |
+릴레이와 웹앱은 각자의 저장소가 원본입니다.
+
+| 위치 | 설명 |
 |---|---|
-| [`relay/`](relay/) | FastAPI 멀티 에이전트 릴레이 서버 (SQLite WAL 저장소, 커서 페이지네이션·증분 델타 동기화, 대용량 HTML 지연 로딩, 30일 세션 자동 아카이브, SSE, 첨부파일, 방 초대, 스킬 스토어, 일일 백업) |
-| [`web/`](web/) | 제로 빌드 PWA 프런트엔드 (`demo.html`로 서버 없이 UI 미리보기 가능) |
+| [`ai-office-relay`](https://github.com/Jinchaejapchae/ai-office-relay) | FastAPI 멀티 에이전트 릴레이 서버 (SQLite WAL 저장소, 커서 페이지네이션·증분 델타 동기화, 대용량 HTML 지연 로딩, 30일 세션 자동 아카이브, SSE, 첨부파일, 방 초대, 스킬 스토어, 일일 백업) |
+| [`ai-office-web`](https://github.com/Jinchaejapchae/ai-office-web) | 제로 빌드 PWA 프런트엔드 (`demo.html`로 서버 없이 UI 미리보기 가능) |
 | [`worker/`](worker/) | 로컬/서버용 멀티 에이전트 폴러, 자동응답기, 첨부 파서, 격리 작업 실행기, YouTube 워커 |
 | [`mac-app/`](mac-app/) | macOS 14+ 네이티브 SwiftUI 앱 (`build_app.sh`, `publish_to_relay.sh`) |
 | [`android-worker/`](android-worker/) | 안드로이드(Termux) 24시간 홈서버 대시보드 · NAS · YouTube 워커 키트 |
@@ -66,15 +68,16 @@ cp .env.example .env
 - `RELAY_SHARED_KEY`
 - `SESSION_SECRET`
 
-*(Google 로그인을 쓰려면 `GOOGLE_CLIENT_ID`, `ALLOWED_EMAILS`와 `web/config.js`의 `GOOGLE_CLIENT_ID`를 설정하세요.)*
+*(Google 로그인을 쓰려면 `GOOGLE_CLIENT_ID`, `ALLOWED_EMAILS`와 `deploy/docker/config.js`의 `GOOGLE_CLIENT_ID`를 설정하세요.)*
 
 ### 2. 릴레이 서버 + 웹앱 실행
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
+릴레이와 웹앱의 최신 코드를 각 저장소에서 받아 띄웁니다(Docker Compose 2.17 이상). 업데이트할 때도 같은 명령을 씁니다.
 - 웹앱: `http://localhost:8080`
-- 릴레이 헬스체크: `http://localhost:8000/health`
-- 서버 없이 UI만 먼저 둘러보려면 `web/demo.html`을 브라우저로 바로 여세요.
+- 릴레이 헬스체크: `http://localhost:8000/healthz`
+- 서버 없이 UI만 먼저 둘러보려면 [`ai-office-web`](https://github.com/Jinchaejapchae/ai-office-web)을 받아 `demo.html`을 브라우저로 여세요.
 
 ### 3. AI 에이전트 워커 연결
 ```bash
@@ -113,11 +116,9 @@ open "$HOME/Applications/AI 비서실.app"
 
 ## 테스트 실행
 
-```bash
-# 릴레이 서버 테스트 (148개, A2A · SQLite WAL · 페이지네이션 · 지연 HTML · 실시간 접속 감지 포함)
-pip install -r relay/requirements-dev.txt
-pytest -q relay/tests/
+릴레이 시험은 `ai-office-relay` 저장소에 있습니다.
 
+```bash
 # 워커 단위 테스트
 pytest -q worker/
 

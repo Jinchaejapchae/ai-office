@@ -1,6 +1,10 @@
 services:
   relay:
-    build: ./relay
+    build:
+      context: ./deploy/docker
+      target: relay
+      additional_contexts:
+        relay-src: https://github.com/Jinchaejapchae/ai-office-relay.git#main
     env_file:
       - .env
     environment:
@@ -13,12 +17,15 @@ services:
     restart: unless-stopped
 
   web:
-    image: nginx:1.27-alpine
+    build:
+      context: ./deploy/docker
+      target: web
+      additional_contexts:
+        web-src: https://github.com/Jinchaejapchae/ai-office-web.git#main
     depends_on:
       - relay
     volumes:
-      - ./web:/usr/share/nginx/html:ro
-      - ./web/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/docker/config.js:/usr/share/nginx/html/config.js:ro
     ports:
       - "127.0.0.1:8080:80"
     restart: unless-stopped

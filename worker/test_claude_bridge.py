@@ -11,6 +11,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 TOOLS_DIR = Path(__file__).resolve().parent
 
 
@@ -819,16 +821,24 @@ def test_code_rooms_can_be_extended_by_env(monkeypatch):
     assert not bridge.is_owner_direct_item({"room": "wife", "is_owner_direct": True})
 
 
-def _client_short_control_patterns() -> list[re.Pattern]:
+def _client_short_control_pattern(client: str) -> re.Pattern:
     root = Path(__file__).resolve().parent.parent
-    js = (root / "web" / "app.js").read_text(encoding="utf-8")
-    js_src = re.search(r"const CODING_SHORT_CONTROL_RE = /(.+)/i;", js).group(1)
-    swift = (root / "mac-app" / "Sources" / "AIOfficeApp.swift").read_text(encoding="utf-8")
-    swift_src = re.search(r'pattern: #"(\^\(\?:\(\?:@\\S\+\\s\+\)\*.+?)"#', swift).group(1)
-    return [re.compile(js_src, re.IGNORECASE), re.compile(swift_src, re.IGNORECASE)]
+    if client == "web":
+        # 웹앱은 다른 저장소(ai-office-web)다. 옆 폴더에 받아 둔 것이 있을 때만 본다.
+        # PR의 자동 시험은 AI_OFFICE_WEB_DIR로 정해 주므로, 파일이 없으면 건너뛰지 않고 실패한다.
+        given = os.environ.get("AI_OFFICE_WEB_DIR")
+        app_js = Path(given or root.parent / "ai-office-web") / "app.js"
+        if not given and not app_js.is_file():
+            pytest.skip("ai-office-web 폴더가 옆에 없음")
+        src = re.search(r"const CODING_SHORT_CONTROL_RE = /(.+)/i;", app_js.read_text(encoding="utf-8")).group(1)
+    else:
+        swift = (root / "mac-app" / "Sources" / "AIOfficeApp.swift").read_text(encoding="utf-8")
+        src = re.search(r'pattern: #"(\^\(\?:\(\?:@\\S\+\\s\+\)\*.+?)"#', swift).group(1)
+    return re.compile(src, re.IGNORECASE)
 
 
-def test_coding_toggle_never_wraps_a_reply_the_bridge_understands():
+@pytest.mark.parametrize("client", ["web", "mac"])
+def test_coding_toggle_never_wraps_a_reply_the_bridge_understands(client):
     """With Coding ON the apps add `[작업] repo` to messages. A reply like `올리고 머지해`
     must reach the bridge as is, or it starts a new task instead of answering the pending one."""
     replies = [
@@ -842,11 +852,11 @@ def test_coding_toggle_never_wraps_a_reply_the_bridge_understands():
     ]
     bridge_res = [bridge.APPROVAL_REPLY_RE, bridge.CANCEL_REPLY_RE, bridge.PUBLISH_REPLY_RE,
                   bridge.PUBLISH_AND_MERGE_REPLY_RE, bridge.MERGE_REPLY_RE, bridge.KEEP_LOCAL_REPLY_RE]
-    for pat in _client_short_control_patterns():
-        for r in replies:
-            assert pat.match(r), r
-            assert pat.match(f"@Claude {r}"), r
-        assert not pat.match("EarthCity 버그 고쳐줘")
+    pat = _client_short_control_pattern(client)
+    for r in replies:
+        assert pat.match(r), r
+        assert pat.match(f"@Claude {r}"), r
+    assert not pat.match("EarthCity 버그 고쳐줘")
     # Every bridge reply word in the list is a real bridge reply (keeps the list honest).
     runner_words = {"허용해줘", "그렇게 해", "중지"}
     for r in replies:
