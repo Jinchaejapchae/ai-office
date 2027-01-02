@@ -127,24 +127,20 @@ def _is_primary_room(room: Any) -> bool:
     return norm in ("", "lee", "default")
 
 
-def _format_active_skills(active_skills: Any, max_chars: int = 3200) -> str:
-    if not isinstance(active_skills, list) or not active_skills:
-        return ""
-    lines = ["\n[이 방에 설치된 활성 스킬 · MCP — 관련 요청 시 적극 활용]"]
-    used = len(lines[0])
-    for sk in active_skills[:8]:
-        if not isinstance(sk, dict):
-            continue
+def _format_active_skills(active_skills: Any, max_chars: int = 8000) -> str:
+    """Every enabled skill gets a line. With many long ones each is shortened, none is left out."""
+    skills = [sk for sk in active_skills if isinstance(sk, dict)] if isinstance(active_skills, list) else []
+    lines = [
+        "\n[이 방에 설치된 활성 스킬 · MCP — 관련 요청 시 적극 활용. "
+        "MCP 도구가 네 도구 목록에 없으면 쓴 척하지 말고 다른 방법으로 답해라]"
+    ]
+    for sk in skills:
         name = str(sk.get("name") or "").strip()
         inst = str(sk.get("instructions") or sk.get("description") or "").strip()
         if not name or not inst:
             continue
         kind = "MCP" if str(sk.get("kind") or "") == "mcp" else "스킬"
-        entry = f"- [{kind}] {name}: {inst[:500]}"
-        if used + len(entry) + 1 > max_chars:
-            break
-        lines.append(entry)
-        used += len(entry) + 1
+        lines.append(f"- [{kind}] {name}: {inst}"[: max_chars // len(skills)])
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
