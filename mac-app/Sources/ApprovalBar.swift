@@ -3,114 +3,55 @@ import SwiftUI
 // MARK: - 승인 대기 상태
 
 extension OfficeStore {
-    private static let approvalHistorySize = 300
-    private static let approvalHistoryMaxPages = 10
-
-    private static func approvalMessage(_ item: ChatItem) -> ApprovalMessage {
-        func ms(_ iso: String?) -> Int { TimeHelper.parse(iso).map { Int(($0.timeIntervalSince1970 * 1000).rounded(.down)) } ?? 0 }
-        return ApprovalMessage(
-            id: item.id, seq: item.seq ?? 0, source: item.source,
-            message: item.message ?? "", reply: item.reply ?? "", status: item.status ?? "", target: item.target,
-            createdMs: ms(item.created_at), repliedMs: ms(item.replied_at),
-            passed: item.passed == true, cancelled: item.cancelled == true,
-            hasExtras: !(item.reply_to ?? "").isEmpty || item.reply_quote != nil || !(item.attachments ?? []).isEmpty
-        )
-    }
-
     private static var nowMs: Int { Int(Date().timeIntervalSince1970 * 1000) }
 
-    var waitingApprovals: [ApprovalView] { approvalViews.filter { $0.kind == .waiting || $0.kind == .unclear } }
+    /// 입력창 위에 모아 둘 요청
+    var waitingApprovals: [ApprovalView] { approvalViews.filter { $0.kind != .sent } }
 
-    func approvalView(for itemID: String) -> ApprovalView? { approvalViews.first { $0.itemID == itemID } }
+    func approvalView(for itemID: String) -> ApprovalView? { approvalViews.first { $0.approval.item_id == itemID } }
 
-    /// 비우기·세션 이동 때 부른다. 그 전에 보낸 요청의 답은 버린다.
+    /// 비우기·세션 이동 때 부른다.
     func resetApprovalState() {
-        approvalHistory = []
-        approvalHistoryCursor = nil
-        approvalHistoryPages = 0
-        approvalHistoryComplete = false
-        approvalHistoryLoading = false
-        approvalHistoryRun += 1
         approvalPresses = [:]
-        if !approvalViews.isEmpty { approvalViews = [] }
+        setApprovals(nil)
+    }
+
+    func setApprovals(_ list: [Approval]?) {
+        if approvals != list { approvals = list }
+        refreshApprovals()
     }
 
     func refreshApprovals() {
-        // 저장해 둔 대화만 보이는 동안에는 다른 기기에서 이미 답했는지 모르므로 버튼을 내지 않는다.
-        guard hasLoadedFeedOnce else {
-            if !approvalViews.isEmpty { approvalViews = [] }
-            return
-        }
-        var byID = approvalHistory
-            .reduce(into: [String: ApprovalMessage]()) { $0[$1.id] = $1 }
-        for item in items { byID[item.id] = Self.approvalMessage(item) }
-        let merged = byID.values.sorted { $0.seq != $1.seq ? $0.seq < $1.seq : $0.id < $1.id }
-        let next = ApprovalRules.views(
-            merged, presses: approvalPresses,
-            historyComplete: !feedHasMoreOnServer || approvalHistoryComplete, nowMs: Self.nowMs
-        )
+        let next = ApprovalRules.views(approvals ?? [], presses: &approvalPresses, nowMs: Self.nowMs)
         if next != approvalViews { approvalViews = next }
-    }
-
-    /// 처음 받는 60개보다 오래된 카드도 찾도록 세션을 열 때 한 번 더 거슬러 받는다(대화창에는 그리지 않음).
-    /// 잠긴 격리 폴더 카드가 있으면 끝까지 확인될 때까지 더 받는다.
-    func loadApprovalHistory() async {
-        func needMore() -> Bool {
-            approvalHistoryPages == 0
-                || (approvalHistoryPages < Self.approvalHistoryMaxPages && approvalViews.contains { $0.kind == .checking })
-        }
-        guard feedHasMoreOnServer, let oldest = feedOldestSeq, !approvalHistoryLoading, !approvalHistoryComplete, needMore() else { return }
-        let run = approvalHistoryRun
-        let sid = currentSessionID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "default"
-        approvalHistoryLoading = true
-        defer { if run == approvalHistoryRun { approvalHistoryLoading = false } }
-        while !approvalHistoryComplete && needMore() {
-            let before = approvalHistoryCursor ?? oldest
-            // 받지 못하면 다음 새로고침 때 이어서 받는다
-            guard let (data, http) = try? await relayGET(
-                path: "/api/chat/feed?session_id=\(sid)&before_seq=\(before)&limit=\(Self.approvalHistorySize)&compact_html=1"
-            ), http.statusCode == 200, let page = try? JSONDecoder().decode(FeedResponse.self, from: data) else { return }
-            guard run == approvalHistoryRun else { return }
-            let older = page.items ?? []
-            approvalHistory = older.map(Self.approvalMessage) + approvalHistory
-            approvalHistoryPages += 1
-            if page.has_more == true, !older.isEmpty, let cursor = page.oldest_seq {
-                approvalHistoryCursor = cursor
-            } else {
-                approvalHistoryComplete = true
-            }
-            refreshApprovals()
-        }
     }
 
     func answerApproval(_ shown: ApprovalView, accept: Bool) async {
         // 그사이 답했거나, 더 새 요청이 왔거나, 세션을 옮긴 카드는 보내지 않는다.
         refreshApprovals()
-        guard let view = approvalView(for: shown.itemID), view.kind == .waiting else { return }
-        let run = approvalHistoryRun
-        let action = view.banner.action
-        let who = view.source == "antigravity" ? "@Antigravity" : "@Claude"
-        let feedMs = (items.map { Self.approvalMessage($0).createdMs }.max() ?? 0) + 1
+        let approval = shown.approval
+        guard approval.session_id == currentSessionID,
+              let view = approvalViews.first(where: { $0.approval.id == approval.id }), view.kind == .waiting else { return }
+        let label = accept ? view.action.okLabel : view.action.noLabel
+        let who = approval.source == "antigravity" ? "@Antigravity" : "@Claude"
         let ok = await sendQuickBridgeAction(
-            agentSource: view.source,
-            command: view.banner.command(accept: accept),
-            bannerText: "\(who) \(accept ? action.okLabel : action.noLabel) 요청을 보냈습니다"
+            agentSource: approval.source,
+            command: "\(view.action.command(accept: accept)) #\(approval.id)",
+            bannerText: "\(who) \(label) 요청을 보냈습니다"
         )
-        guard ok, run == approvalHistoryRun else { return }
-        approvalPresses[view.itemID] = ApprovalPress(
-            label: accept ? action.okLabel : action.noLabel, atMs: Self.nowMs, feedMs: feedMs
-        )
+        guard ok, approval.session_id == currentSessionID else { return }
+        approvalPresses[approval.id] = ApprovalPress(label: label, atMs: Self.nowMs)
         refreshApprovals()
         try? await Task.sleep(nanoseconds: UInt64(ApprovalRules.sendGraceMs + 100) * 1_000_000)
-        if run == approvalHistoryRun { refreshApprovals() }
+        refreshApprovals()
     }
 
     /// 요청이 나온 말풍선으로 간다. 아직 받지 않은 옛 대화면 더 받는다.
     func showApprovalCard(_ itemID: String) async {
-        let run = approvalHistoryRun
+        let sid = currentSessionID
         for _ in 0..<8 where !items.contains(where: { $0.id == itemID }) && feedHasMoreOnServer {
             await loadOlderMessages()
-            guard run == approvalHistoryRun else { return }
+            guard sid == currentSessionID else { return }
         }
         if items.contains(where: { $0.id == itemID }) { approvalFocus = ApprovalFocus(itemID: itemID) }
     }
@@ -127,9 +68,9 @@ private struct ApprovalButtons: View {
     @EnvironmentObject var store: OfficeStore
     let view: ApprovalView
 
-    private var tint: Color { view.banner.action == .publish ? .indigo : .green }
+    private var tint: Color { view.action == .publish ? .indigo : .green }
     private var icon: String {
-        switch view.banner.action {
+        switch view.action {
         case .work: return "checkmark.circle.fill"
         case .publish: return "arrow.up.circle.fill"
         case .merge: return "arrow.triangle.merge"
@@ -141,7 +82,7 @@ private struct ApprovalButtons: View {
             Button {
                 Task { await store.answerApproval(view, accept: true) }
             } label: {
-                Label(view.banner.action.okLabel, systemImage: icon)
+                Label(view.action.okLabel, systemImage: icon)
                     .font(.system(size: 12.5, weight: .bold))
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
@@ -152,7 +93,7 @@ private struct ApprovalButtons: View {
             Button {
                 Task { await store.answerApproval(view, accept: false) }
             } label: {
-                Text(view.banner.action.noLabel)
+                Text(view.action.noLabel)
                     .font(.system(size: 12.5, weight: .semibold))
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6)
@@ -173,8 +114,8 @@ struct BridgeActionRowView: View {
     let item: ChatItem
 
     var body: some View {
-        if store.hasLoadedFeedOnce, ApprovalRules.banner(in: item.reply ?? "") != nil {
-            let view = store.approvalView(for: item.id)
+        let view = store.approvalView(for: item.id)
+        if store.approvals != nil, item.approval != nil || view != nil {
             Group {
                 if let view, view.kind == .waiting {
                     ApprovalButtons(view: view)
@@ -188,16 +129,14 @@ struct BridgeActionRowView: View {
         }
     }
 
+    static let busyText = "이 비서가 답하는 중이에요. 끝나면 버튼이 나와요"
+
     private func statusText(_ view: ApprovalView?) -> String {
-        guard let view else { return "더 새 승인 요청이 아래에 있어요" }
+        guard let view else { return "답을 기다리지 않는 요청이에요" }
         switch view.kind {
         case .waiting: return ""
-        case .busy: return "이 비서가 앞선 답을 처리하고 있어요. 끝나면 버튼이 나와요"
-        case .blocked: return "먼저 이 비서의 코딩 작업 요청에 답해 주세요"
-        case .checking: return "이전 대화를 다 확인한 뒤에 버튼이 나와요"
-        case .unclear: return ApprovalRules.unclearText
-        case .sent: return "\(view.label) 전달 중…"
-        case .done: return "✓ \(view.label) 보냄"
+        case .busy: return Self.busyText
+        case .sent: return "\(view.label) 처리 중…"
         }
     }
 }
@@ -207,15 +146,15 @@ struct ApprovalBarView: View {
     @EnvironmentObject var store: OfficeStore
 
     var body: some View {
-        ForEach(store.waitingApprovals, id: \.itemID) { view in
+        ForEach(store.waitingApprovals, id: \.approval.id) { view in
             HStack(spacing: 10) {
                 Button {
-                    Task { await store.showApprovalCard(view.itemID) }
+                    Task { await store.showApprovalCard(view.approval.item_id) }
                 } label: {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("\(OfficeCatalog.displayName(for: view.source)) · \(view.banner.action.title)")
+                        Text("\(OfficeCatalog.displayName(for: view.approval.source)) · \(view.action.title)")
                             .font(.system(size: 13, weight: .bold))
-                        Text(view.kind == .unclear ? "\(view.banner.scope) · \(ApprovalRules.unclearText)" : view.banner.scope)
+                        Text(view.kind == .busy ? "\(view.approval.scope) · \(BridgeActionRowView.busyText)" : view.approval.scope)
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
