@@ -68,7 +68,7 @@ def test_long_messages_cost_nothing(filler):
 def test_answer_wrapped_as_work_by_an_older_app_is_still_an_answer(tmp_path, monkeypatch):
     """Coding ON in an app that does not know numbers sends `[작업] Repo 승인 #…`. That must never start a new job."""
     f = tmp_path / "p.json"
-    monkeypatch.setattr(bridge, "_run_claude_work", lambda *_a, **_k: pytest.fail("started a job"))
+    monkeypatch.setattr(bridge, "_run_work", lambda *_a, **_k: pytest.fail("started a job"))
 
     def run(text: str) -> str:
         return bridge.run_claude_linked(
