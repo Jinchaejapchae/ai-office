@@ -33,6 +33,7 @@ from typing import Any
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import approval_ids  # noqa: E402
 import claude_perms  # noqa: E402
 import cli_run  # noqa: E402
 import task_sandbox  # noqa: E402
@@ -114,13 +115,22 @@ def _strip_mentions(text: str) -> str:
     return LEADING_MENTION_RE.sub("", (text or "").strip()).strip()
 
 
+def _control_body(text: str) -> str:
+    return approval_ids.parse_answer(_strip_mentions(text), (APPROVAL_RE, CANCEL_RE))[0]
+
+
+def reply_task_id(text: str) -> str:
+    """The 작업 번호 in an answer such as `@Claude 승인 #k7q2m`. "" when it is not such an answer."""
+    return approval_ids.parse_answer(_strip_mentions(text), (APPROVAL_RE, CANCEL_RE))[1]
+
+
 def is_approval_reply(text: str) -> bool:
-    body = _strip_mentions(text)
+    body = _control_body(text)
     return bool(body and APPROVAL_RE.match(body))
 
 
 def is_cancel_reply(text: str) -> bool:
-    body = _strip_mentions(text)
+    body = _control_body(text)
     return bool(body and CANCEL_RE.match(body))
 
 
@@ -214,16 +224,24 @@ def get_pending_task(key: str, pending_file: Path = PENDING_LOCAL_FILE) -> dict[
         return _read_pending_unlocked(pending_file).get(key)
 
 
-def save_pending_task(key: str, record: dict[str, Any], pending_file: Path = PENDING_LOCAL_FILE) -> None:
+def save_pending_task(key: str, record: dict[str, Any], pending_file: Path = PENDING_LOCAL_FILE) -> str:
+    """Keep the record as the one waiting card and return its new 작업 번호."""
+    task_id = approval_ids.new_id()
     with _PENDING_LOCK:
         data = _read_pending_unlocked(pending_file)
-        data[key] = {**record, "created_ts": _dt.datetime.now(_dt.timezone.utc).timestamp()}
+        data[key] = {**record, "task_id": task_id, "created_ts": _dt.datetime.now(_dt.timezone.utc).timestamp()}
         _write_pending_unlocked(data, pending_file)
+    return task_id
 
 
-def pop_pending_task(key: str, pending_file: Path = PENDING_LOCAL_FILE) -> dict[str, Any] | None:
+def pop_pending_task(
+    key: str, pending_file: Path = PENDING_LOCAL_FILE, expected: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    """Take the waiting record. With `expected`, only if it is still that same card."""
     with _PENDING_LOCK:
         data = _read_pending_unlocked(pending_file)
+        if expected is not None and approval_ids.record_id(data.get(key)) != approval_ids.record_id(expected):
+            return None
         entry = data.pop(key, None)
         _write_pending_unlocked(data, pending_file)
         return entry
@@ -556,7 +574,7 @@ def describe_requested_permissions(text: str) -> list[str]:
     return perms
 
 
-def _approval_banner(agent: str, summary_request: str, *, policy_was_off: bool = False) -> str:
+def _approval_banner(agent: str, summary_request: str, task_id: str, *, policy_was_off: bool = False) -> str:
     mention = "@Antigravity" if agent == "antigravity" else "@Claude"
     short_req = summary_request.strip().replace("\n", " ")[:140]
     perms_lines = "\n".join(f"  - {p}" for p in describe_requested_permissions(summary_request))
@@ -565,13 +583,14 @@ def _approval_banner(agent: str, summary_request: str, *, policy_was_off: bool =
         if policy_was_off
         else "요청하신 작업을 전용 격리 작업 폴더에서 바로 실행하려면 아래 권한 승인이 필요합니다.\n"
     )
+    head = approval_ids.banner_head("로컬 작업 승인 대기", "격리 작업 폴더", task_id, " · 결과 파일 채팅 첨부")
     return (
         f"{off_note}"
         f"- **요청 작업**: {short_req}\n"
         f"- **요청하는 권한**:\n{perms_lines}\n"
         f"- **보호 범위**: 개인 문서(`vault/`)·비밀번호/키·외부 결제/메일/게시는 절대 접근하지 않습니다.\n\n"
         f"---\n"
-        f"⚡ **로컬 작업 승인 대기** (`격리 작업 폴더` · 결과 파일 채팅 첨부)\n"
+        f"⚡ {head}\n"
         f"위 권한을 허용하고 바로 진행할까요? **`{mention} 승인`**(또는 `권한 줄게`)이라고 답하시거나 아래 **승인 · 바로 실행** 버튼을 눌러 주세요.\n"
         f"_(매번 확인 없이 바로 실행하려면 설정(⚙️) → **로컬 실행 권한 → 바로 허용**을 켜시면 됩니다.)_"
     )
@@ -620,11 +639,16 @@ def maybe_handle_local_task(
         task_options["fallback_bin_path"] = None
 
     # 1. Handle reply to a pending approval
+    already_taken = "이 작업은 방금 처리됐거나 새 요청으로 바뀌어서 아무것도 실행하지 않았어요. 가장 최근 카드를 확인해 주세요."
+    reply_id = reply_task_id(joined)
+    if approval_ids.mismatch(reply_id, pending):
+        return approval_ids.stale_reply(reply_id, pending), []
     if pending:
         if is_cancel_reply(joined):
             if not is_owner_direct_item(item):
                 return "작업 취소는 사용자님만 직접 확인해 주실 수 있어요.", []
-            pop_pending_task(pkey, pending_file=pending_file)
+            if not pop_pending_task(pkey, pending_file=pending_file, expected=pending):
+                return already_taken, []
             return "대기 중이던 로컬 작업을 취소했습니다.", []
         if is_approval_reply(joined):
             if not is_owner_direct_item(item):
@@ -637,7 +661,8 @@ def maybe_handle_local_task(
             videos = _videos_for_mac(request_text)
             if problem := _youtube_problem(videos):
                 return problem, []  # still waiting, so "승인" works once the Mac is on
-            pop_pending_task(pkey, pending_file=pending_file)
+            if not pop_pending_task(pkey, pending_file=pending_file, expected=pending):
+                return already_taken, []
             if not effective_bin:
                 return f"현재 서버/기기에 `{agent}` 실행 CLI가 감지되지 않아 로컬 작업을 실행할 수 없어요.", []
             return execute_workspace_task(
@@ -673,9 +698,9 @@ def maybe_handle_local_task(
         )
 
     # policy == "approve" (default) or "off" (offers 1-time per-task permission approval)
-    save_pending_task(
+    task_id = save_pending_task(
         pkey,
         {"agent": agent, "room": room, "request_text": joined},
         pending_file=pending_file,
     )
-    return _approval_banner(agent, joined, policy_was_off=(policy == "off")), []
+    return _approval_banner(agent, joined, task_id, policy_was_off=(policy == "off")), []
