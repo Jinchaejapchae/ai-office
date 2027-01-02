@@ -1,0 +1,33 @@
+name: Docker quick start
+
+# Starts the README's docker compose setup and checks that the relay and the web app answer.
+
+on:
+  pull_request:
+    paths:
+      - "docker-compose.yml"
+      - "deploy/docker/**"
+      - ".env.example"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  up:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: cp .env.example .env && docker compose up -d --build
+      - name: Relay and web app answer
+        run: |
+          curl -fsS --retry 20 --retry-delay 2 --retry-all-errors localhost:8080/healthz
+          curl -fsS localhost:8000/healthz | grep -q sqlite
+          curl -fsS localhost:8080/ | grep -q app.js
+          curl -fsS localhost:8080/config.js | grep -q 'RELAY_URL: ""'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/chat/feed)" = 401
+      - if: failure()
+        run: docker compose logs

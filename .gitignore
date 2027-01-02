@@ -10,4 +10,3 @@ __pycache__/
 *.app/
 state.json
 backups/
-web/config.local.js

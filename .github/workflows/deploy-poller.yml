@@ -37,9 +37,17 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install pytest
+      # The web app lives in its own repo. PRs check that its reply words still match the worker's.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          repository: Jinchaejapchae/ai-office-web
+          path: ai-office-web
       - name: Worker tests
         working-directory: worker
         run: python -m pytest -q
+        env:
+          AI_OFFICE_WEB_DIR: ${{ github.workspace }}/ai-office-web
       - name: Deploy script tests
         working-directory: deploy/oracle-poller
         run: python -m pytest -q
