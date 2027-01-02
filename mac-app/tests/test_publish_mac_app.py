@@ -5,7 +5,17 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD_SH = ROOT / "build_app.sh"
 PUBLISH_SH = ROOT / "publish_to_relay.sh"
 UPDATER_SWIFT = ROOT / "Sources" / "AppUpdater.swift"
-MAIN_SWIFT = ROOT / "Sources" / "AIOfficeApp.swift"
+
+
+# 처음부터 따로 있던 파일. 시험마다 이름으로 읽는다.
+OWN_FILES = {"AppUpdater", "ApprovalBar", "ApprovalState", "CodeCardAndTerminal", "CodingSync", "FamilyInvite",
+             "FeedPerformanceAndScroll", "PaneLayout", "RelayAuth", "RelayErrorText", "SkillsStore"}
+
+
+def app_source() -> str:
+    """앱 화면과 OfficeStore 코드. 여러 파일로 나뉘어 있어서 합쳐서 본다."""
+    files = sorted(p for p in (ROOT / "Sources").glob("*.swift") if p.stem not in OWN_FILES)
+    return "\n".join(p.read_text(encoding="utf-8") for p in files)
 
 
 def test_shell_scripts_syntax_and_dry_run():
@@ -29,7 +39,7 @@ def test_build_sh_injects_app_version_variable():
 
 def test_swift_updater_integrity_and_wiring():
     upd = UPDATER_SWIFT.read_text(encoding="utf-8")
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     assert "SHA256.hash(data: zipData)" in upd
     assert "/api/app/mac/latest" in upd
     assert "/api/app/mac/download" in upd
@@ -42,7 +52,7 @@ def test_swift_updater_integrity_and_wiring():
 
 def test_swift_family_invite_wiring_and_safety():
     inv = (ROOT / "Sources" / "FamilyInvite.swift").read_text(encoding="utf-8")
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     assert "/api/admin/rooms" in inv
     assert "FamilyInviteSectionView" in main
     assert "loadAdminInvitedRooms()" in main
@@ -51,7 +61,7 @@ def test_swift_family_invite_wiring_and_safety():
 
 
 def test_swift_code_bridge_is_agent_agnostic():
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     assert "bridgeAgent" not in main
     assert "로컬 코드 연동 (모든 비서 공통)" in main
 
@@ -59,7 +69,7 @@ def test_swift_code_bridge_is_agent_agnostic():
 def test_swift_code_card_and_terminal_build_wiring():
     cc = (ROOT / "Sources" / "CodeCardAndTerminal.swift").read_text(encoding="utf-8")
     perf = (ROOT / "Sources" / "FeedPerformanceAndScroll.swift").read_text(encoding="utf-8")
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     assert "on run argv" in cc
     assert "do script (item 1 of argv)" in cc
     assert "CodeCardView" in main
@@ -70,7 +80,7 @@ def test_swift_code_card_and_terminal_build_wiring():
 
 
 def test_swift_split_settings_and_no_redundant_subtitle():
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     assert ".navigationSubtitle(" not in main
     assert "enum SettingsCategory" in main
     assert ".onHover { hovering in" in main
@@ -78,7 +88,7 @@ def test_swift_split_settings_and_no_redundant_subtitle():
 
 def test_swift_skills_store_wiring():
     sk = (ROOT / "Sources" / "SkillsStore.swift").read_text(encoding="utf-8")
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     assert "/api/chat/skills/install" in sk
     assert "SkillsStorePaneView" in main
     assert "loadRoomSkills()" in main
@@ -107,7 +117,7 @@ def test_no_duplicate_dock_open_n_and_icon_preserved():
 
 def test_feed_scroll_anchor_and_fullscreen_perf_isolation():
     perf_swift = (ROOT / "Sources/FeedPerformanceAndScroll.swift").read_text(encoding="utf-8")
-    main_swift = (ROOT / "Sources/AIOfficeApp.swift").read_text(encoding="utf-8")
+    main_swift = app_source()
     code_swift = (ROOT / "Sources/CodeCardAndTerminal.swift").read_text(encoding="utf-8")
     assert ".defaultScrollAnchor(.bottom)" in perf_swift
     assert "class ComposerDraftState" in perf_swift
@@ -146,14 +156,14 @@ def test_web_search_opened_for_claude_and_gemini_and_table_rule():
 
 
 def test_mac_math_typesetting_and_markdown_inline():
-    main_swift = MAIN_SWIFT.read_text(encoding="utf-8")
+    main_swift = app_source()
     perf_swift = (ROOT / "Sources/FeedPerformanceAndScroll.swift").read_text(encoding="utf-8")
     assert "latexToAttributedString" in main_swift
     assert ".swiftUI.baselineOffset" in main_swift
     assert r'("\\bullet", "•")' in main_swift
     assert r'("\\ ", " ")' in main_swift
     assert "MathFormatter.latexToAttributedString" in perf_swift
-    math_section = main_swift.split("enum MathFormatter")[1].split("struct MathEquationCardView")[0]
+    math_section = (ROOT / "Sources/MathFormatter.swift").read_text(encoding="utf-8")
     assert "matchesPattern(" in math_section
     assert "result.replaceSubrange(" not in math_section
     assert "out.replaceSubrange(" not in math_section
@@ -179,7 +189,7 @@ def test_mac_math_typesetting_and_markdown_inline():
 
 
 def test_settings_motion_and_version_gated_folder_scan():
-    main_swift = MAIN_SWIFT.read_text(encoding="utf-8")
+    main_swift = app_source()
     # Settings spring motion matching main view
     assert 'matchedGeometryEffect(id: "activeSettingsCat"' in main_swift
     assert ".id(activeCategory)" in main_swift
@@ -192,8 +202,9 @@ def test_settings_motion_and_version_gated_folder_scan():
     assert 'home.appendingPathComponent("Documents"),' not in main_swift
     # Status bar moved directly above composer, and @ mentions are connection-aware
     perf_swift = (ROOT / "Sources/FeedPerformanceAndScroll.swift").read_text(encoding="utf-8")
-    assert main_swift.index("FeedScrollSectionView()") < main_swift.index("activeAgentsStrip")
-    assert main_swift.index("activeAgentsStrip") < main_swift.index("ComposerBarView(composer:")
+    room = (ROOT / "Sources/ContentView.swift").read_text(encoding="utf-8")
+    assert room.index("FeedScrollSectionView()") < room.index("activeAgentsStrip")
+    assert room.index("activeAgentsStrip") < room.index("ComposerBarView(composer:")
     assert "var connectedAgentIDs: Set<String>" in main_swift
     assert "func promptConnectAgent(_ agentID: String)" in main_swift
     assert "func mentionCandidates(activeAgents: [AgentInfo], connectedIDs: Set<String>)" in perf_swift
@@ -201,7 +212,7 @@ def test_settings_motion_and_version_gated_folder_scan():
 
 
 def test_mac_perf_pagination_delta_cache_and_lazy_html():
-    main_swift = MAIN_SWIFT.read_text(encoding="utf-8")
+    main_swift = app_source()
     perf_swift = (ROOT / "Sources/FeedPerformanceAndScroll.swift").read_text(encoding="utf-8")
     # Stage 1 & 2: cursor pagination, delta sync, disk snapshot cache, incremental artifact cache
     assert "let has_more: Bool?" in main_swift
@@ -250,7 +261,7 @@ def test_mac_perf_pagination_delta_cache_and_lazy_html():
 
 def test_update_auto_rollback_watchdog_health_guard_and_manual_rollback():
     upd = UPDATER_SWIFT.read_text(encoding="utf-8")
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     build_sh = BUILD_SH.read_text(encoding="utf-8")
 
     # Layer 1: persistent last-known-good backup (never overwrite with unverified version)
@@ -322,12 +333,12 @@ def test_update_auto_rollback_watchdog_health_guard_and_manual_rollback():
 
 def test_swift_reads_the_visualization_the_relay_sends():
     """The relay answers {"content": ...}. Reading another field showed raw JSON instead of the picture."""
-    loader = MAIN_SWIFT.read_text(encoding="utf-8").split("func loadOffloadedHTMLArtifactIfNeeded", 1)[1][:1200]
+    loader = app_source().split("func loadOffloadedHTMLArtifactIfNeeded", 1)[1][:1200]
     assert 'obj["content"] as? String' in loader and 'obj["html"]' not in loader
 
 
 def test_swift_saved_chat_is_separate_per_key():
-    main = MAIN_SWIFT.read_text(encoding="utf-8")
+    main = app_source()
     assert 'feed-\\(feedSnapshotScope)-' in main
     save_key = main.split("func saveAPIKey", 1)[1][:1200]
     assert "pruneFeedSnapshots()" in save_key and 'selectSession("default")' in save_key

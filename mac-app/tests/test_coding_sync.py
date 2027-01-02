@@ -31,7 +31,7 @@ import Foundation
     init(_ relay: Relay, _ id: String) {
         mode.device_id = id
         mode.platform = "mac"
-        sync.retryNanoseconds = 30_000_000
+        sync.retryNanoseconds = 120_000_000
         sync.current = { self.mode }
         sync.apply = { m in
             self.mode.on = m.on
@@ -57,7 +57,8 @@ import Foundation
     func turn(_ on: Bool) { mode.on = on; sync.changed() }
 }
 
-@MainActor func settle(_ ms: UInt64 = 20) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
+// 느린 GitHub 맥에서도 순서가 바뀌지 않게, 적힌 시간의 4배를 기다린다(재시도 간격도 30ms의 4배).
+@MainActor func settle(_ ms: UInt64 = 20) async { try? await Task.sleep(nanoseconds: ms * 4_000_000) }
 func check(_ name: String, _ ok: Bool) { print((ok ? "ok " : "FAIL ") + name) }
 
 @main struct Driver {

@@ -830,9 +830,11 @@ def _client_short_control_pattern(client: str) -> re.Pattern:
         app_js = Path(given or root.parent / "ai-office-web") / "app.js"
         if not given and not app_js.is_file():
             pytest.skip("ai-office-web 폴더가 옆에 없음")
-        src = re.search(r"const CODING_SHORT_CONTROL_RE = /(.+)/i;", app_js.read_text(encoding="utf-8")).group(1)
+        # 화면 코드는 app.js 하나이거나 js/ 폴더에 나뉘어 있다
+        code = "\n".join(p.read_text(encoding="utf-8") for p in [app_js, *sorted(app_js.parent.glob("js/*.js"))])
+        src = re.search(r"const CODING_SHORT_CONTROL_RE = /(.+)/i;", code).group(1)
     else:
-        swift = (root / "mac-app" / "Sources" / "AIOfficeApp.swift").read_text(encoding="utf-8")
+        swift = "\n".join(p.read_text(encoding="utf-8") for p in (root / "mac-app" / "Sources").glob("*.swift"))
         src = re.search(r'pattern: #"(\^\(\?:\(\?:@\\S\+\\s\+\)\*.+?)"#', swift).group(1)
     return re.compile(src, re.IGNORECASE)
 
