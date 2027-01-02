@@ -1228,6 +1228,20 @@ def _load_local_task_runner():
     return _load_worker_module("local_task_runner.py", "ai_office_local_task_runner")
 
 
+def waiting_cards(item: dict[str, Any], source: str) -> list[dict[str, Any]] | None:
+    """Every task of this assistant that waits for the owner's approval in this room and session.
+
+    None when it cannot be told, so the relay keeps what it knew.
+    """
+    if source not in ("claude", "antigravity"):
+        return None
+    modules = [_load_claude_bridge(), _load_local_task_runner()]
+    if None in modules:
+        return None
+    cards = [module.waiting_card(item, source) for module in modules]
+    return [card for card in cards if card]
+
+
 def _has_repo_bridge_priority(source: str, item: dict[str, Any]) -> bool:
     if not _is_primary_room(item.get("room")):
         return False

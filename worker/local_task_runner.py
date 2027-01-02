@@ -51,6 +51,7 @@ except ValueError:
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_OUTPUT_FILES = 5
 RESULT_SUFFIX = "-files"
+ISOLATED_SCOPE = "격리 작업 폴더"  # how a card names this kind of task
 _PENDING_LOCK = threading.Lock()
 
 LEADING_MENTION_RE = re.compile(r"^(?:@\S+\s*)+")
@@ -245,6 +246,12 @@ def pop_pending_task(
         entry = data.pop(key, None)
         _write_pending_unlocked(data, pending_file)
         return entry
+
+
+def waiting_card(item: dict[str, Any], agent: str) -> dict[str, Any] | None:
+    """The card this room and session still waits on, in the form the relay shows to the apps."""
+    task_id = approval_ids.record_id(get_pending_task(_pending_key(item, agent)))
+    return {"id": task_id, "action": "work", "scope": ISOLATED_SCOPE, "local": True} if task_id else None
 
 
 def detect_available_media_tools(path: str | None = None) -> str:
@@ -583,7 +590,7 @@ def _approval_banner(agent: str, summary_request: str, task_id: str, *, policy_w
         if policy_was_off
         else "요청하신 작업을 전용 격리 작업 폴더에서 바로 실행하려면 아래 권한 승인이 필요합니다.\n"
     )
-    head = approval_ids.banner_head("로컬 작업 승인 대기", "격리 작업 폴더", task_id, " · 결과 파일 채팅 첨부")
+    head = approval_ids.banner_head("로컬 작업 승인 대기", ISOLATED_SCOPE, task_id, " · 결과 파일 채팅 첨부")
     return (
         f"{off_note}"
         f"- **요청 작업**: {short_req}\n"
