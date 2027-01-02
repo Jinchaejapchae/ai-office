@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude <-> Claude Code 2-way bridge for AI 비서실 (Stage 1 + Stage 2).
+"""Claude Code / Antigravity 2-way bridge for AI 비서실 (Stage 1 + Stage 2).
 
 Stage 1 (Always-on safe continuity & repo reading):
   - Maps each AI 비서실 (room, session_id, scope) to a persistent Claude Code session ID
@@ -12,7 +12,7 @@ Stage 1 (Always-on safe continuity & repo reading):
 
 Stage 2 (Owner-only explicit `[작업]` isolated-branch coding mode):
   - Triggered ONLY when ALL of the following hold:
-      1. The answering assistant is `claude`.
+      1. The answering assistant is `claude` or `antigravity` (same flow; see `_Cli`).
       2. `item["is_owner_direct"]` is True (direct owner message from `web`; NEVER from
          Muse, Gemini, Antigravity, or relayed assistant turns).
       3. The message explicitly includes `[작업]`, `[task]`, `/작업`, `/work`, or `작업모드:`.
@@ -39,7 +39,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 try:
     import fcntl  # type: ignore[import-not-found]
@@ -1371,300 +1371,6 @@ def _handle_pending_action(
     return None
 
 
-def _run_claude_work(
-    bin_path: str,
-    item: dict[str, Any],
-    system: str,
-    work_user_prompt: str,
-    repo_name: str,
-    repo_path: Path,
-    *,
-    clean_reply_fn,
-    sessions_file: Path,
-    pending_file: Path,
-    work_timeout: int,
-    summary_hint: str = "",
-    create_if_missing: bool = False,
-) -> str | None:
-    with _get_repo_work_lock(repo_path):
-        created_note = ""
-        if create_if_missing and not (repo_path / ".git").exists():
-            init_ok, init_state = ensure_new_project_repo(repo_name, repo_path)
-            if not init_ok:
-                return init_state
-            if init_state == "created":
-                created_note = f"🆕 새 로컬 프로젝트 생성: `{repo_path}`\n\n"
-
-        ok, branch_or_err = prepare_work_branch(repo_path, str(item.get("id") or "task"))
-        if not ok:
-            return branch_or_err
-        branch = branch_or_err
-
-        skey = session_key(item, scope=f"work:{repo_name}")
-        existing = load_sessions(sessions_file).get(skey) or {}
-        prev_sid = str(existing.get("claude_session_id") or "").strip() or None
-
-        work_prompt = (
-            f"{system}"
-            + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
-            + f"\n\n{work_user_prompt}"
-        )
-
-        att_dirs = _session_attachment_dirs(item)
-        cmd = _build_claude_cmd(bin_path, mode="work", resume_id=prev_sid, extra_dirs=att_dirs)
-        try:
-            rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
-            if rc != 0 and prev_sid:
-                cmd = _build_claude_cmd(bin_path, mode="work", resume_id=None, extra_dirs=att_dirs)
-                rc, stdout, _stderr = _exec_claude_once(cmd, work_prompt, repo_path, work_timeout)
-        except subprocess.TimeoutExpired:
-            return clean_reply_fn(_work_timeout_reply("Claude", repo_name, repo_path, branch, work_timeout))
-        if rc != 0 or not stdout.strip():
-            return None
-
-        reply_text, new_sid = _parse_claude_json_output(stdout)
-        if not reply_text:
-            return None
-
-        final_sid = new_sid or prev_sid
-        if final_sid:
-            save_session_record(
-                skey,
-                {
-                    "claude_session_id": final_sid,
-                    "room": str(item.get("room") or "default"),
-                    "office_session_id": str(item.get("session_id") or "default"),
-                    "repo_name": repo_name,
-                    "repo_path": str(repo_path),
-                    "branch": branch,
-                    "mode": "work",
-                },
-                sessions_file=sessions_file,
-            )
-
-        return _finish_work_reply(
-            agent="claude",
-            agent_mention="Claude",
-            item=item,
-            repo_name=repo_name,
-            repo_path=repo_path,
-            branch=branch,
-            summary_hint=summary_hint or work_user_prompt,
-            reply_text=f"{created_note}{reply_text}",
-            pending_file=pending_file,
-            clean_reply_fn=clean_reply_fn,
-        )
-
-
-def run_claude_linked(
-    bin_path: str,
-    item: dict[str, Any],
-    system: str,
-    user_prompt: str,
-    *,
-    clean_reply_fn,
-    search_roots: list[Path] | None = None,
-    sessions_file: Path = SESSIONS_FILE,
-    pending_file: Path = PENDING_WORK_FILE,
-    chat_workdir: Path = DEFAULT_CHAT_WORKDIR,
-    chat_timeout: int = 120,
-    work_timeout: int = WORK_TIMEOUT_SEC,
-    fast: bool = False,
-) -> str | None:
-    """Run Claude Code CLI with automatic session continuity, approval workflow, branch coding, and PR publish/merge."""
-    answer_texts = item.get("answer_to") or [str(item.get("message") or "")]
-    joined_request = "\n".join(str(t) for t in answer_texts)
-    pkey = pending_work_key(item, "claude")
-    pending = get_pending_work(pkey, pending_file=pending_file)
-
-    if pending:
-        handled = _handle_pending_action(
-            agent="claude",
-            agent_mention="Claude",
-            item=item,
-            joined_request=joined_request,
-            fallback_prompt=user_prompt,
-            pending=pending,
-            pkey=pkey,
-            pending_file=pending_file,
-            run_work_fn=lambda rname, rpath, sprompt, shint, cnew=False: _run_claude_work(
-                bin_path, item, system, sprompt, rname, rpath,
-                clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
-                pending_file=pending_file, work_timeout=work_timeout, summary_hint=shint,
-                create_if_missing=cnew,
-            ),
-        )
-        if handled is not None:
-            return handled
-    else:
-        stale = no_pending_card_reply(joined_request)
-        if stale:
-            return stale
-
-    wants_work = is_work_trigger(joined_request)
-    forced_plan = False
-    if wants_work and not is_owner_direct_item(item):
-        if not is_code_room_item(item):
-            return (
-                "로컬 저장소 코드 수정(`[작업]`)은 안전 규칙상 **대표님이 직접 지시하실 때만** 실행합니다. "
-                "대표님께서 직접 `@Claude [작업] <저장소명> ...`으로 요청해 주세요."
-            )
-        # Another assistant passed `[작업]` on (e.g. Muse splitting the work). Do not refuse and
-        # do not edit: plan read-only and put an approval card up that only the owner can press.
-        wants_work = False
-        forced_plan = True
-    if wants_work:
-
-        repos = discover_repos(search_roots)
-        matched = resolve_repo_from_text(joined_request, repos)
-        create_new = False
-        if not matched:
-            new_raw = extract_new_project_name(joined_request)
-            if new_raw is not None:
-                ok_new, name_or_err, target_path = resolve_new_project_target(
-                    new_raw, repos=repos, search_roots=search_roots
-                )
-                if not ok_new or target_path is None:
-                    return name_or_err
-                matched = (name_or_err, target_path)
-                create_new = not (target_path / ".git").exists()
-        if not matched:
-            repo_names = ", ".join(sorted(repos.keys())[:15]) or "(감지된 로컬 git 저장소 없음)"
-            return (
-                "어떤 저장소에서 작업할지 찾지 못했어요. 저장소 이름을 함께 적어 주세요!\n"
-                f"- 기존 저장소 예: `@Claude [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
-                f"- 새 프로젝트 예: `@Claude [작업] [새프로젝트:my-app] 초기 구조 만들어줘`\n"
-                f"- 감지된 로컬 저장소: `{repo_names}`"
-            )
-
-        repo_name, repo_path = matched
-        return _run_claude_work(
-            bin_path, item, system, user_prompt, repo_name, repo_path,
-            clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
-            pending_file=pending_file, work_timeout=work_timeout, summary_hint=joined_request,
-            create_if_missing=create_new,
-        )
-
-    # Stage 1: Chat / Read-Only mode with automatic session continuity + optional repo read access.
-    # A guest room never gets the owner's local repos or new-project scaffolding, not even to plan.
-    allow_code_room = is_code_room_item(item)
-    repos = discover_repos(search_roots) if allow_code_room else {}
-    matched = resolve_repo_from_text(joined_request, repos)
-    add_dir: Path | None = None
-    repo_name = ""
-    repo_path_str = ""
-    scope = "general"
-    needs_approval_offer = False
-    pending_create_if_missing = False
-    prompt_body = f"{system}\n\n{user_prompt}"
-    if not matched and allow_code_room:
-        new_raw = extract_new_project_name(joined_request)
-        if new_raw is not None:
-            ok_new, name_or_err, target_path = resolve_new_project_target(
-                new_raw, repos=repos, search_roots=search_roots
-            )
-            if not ok_new or target_path is None:
-                return name_or_err
-            if (target_path / ".git").exists():
-                matched = (name_or_err, target_path)
-            else:
-                repo_name = name_or_err
-                repo_path_str = str(target_path)
-                scope = f"new:{repo_name}"
-                needs_approval_offer = True
-                pending_create_if_missing = True
-                prompt_body = (
-                    f"{system}"
-                    + NEW_PROJECT_PLAN_APPENDIX.format(repo_name=repo_name, target_path=repo_path_str)
-                    + f"\n\n{user_prompt}"
-                )
-    if matched:
-        repo_name, repo_path = matched
-        add_dir = _safe_readonly_add_dir(repo_name, repo_path)
-        repo_path_str = str(repo_path)
-        scope = f"read:{repo_name}"
-        needs_approval_offer = forced_plan or is_code_change_intent(joined_request)
-        extra = APPROVAL_PLAN_APPENDIX.format(repo_path=str(add_dir)) if needs_approval_offer else ""
-        prompt_body = (
-            f"{system}"
-            + READONLY_REPO_APPENDIX.format(repo_name=repo_name, repo_path=str(add_dir))
-            + extra
-            + f"\n\n{user_prompt}"
-        )
-
-    skey = session_key(item, scope=scope)
-    existing = load_sessions(sessions_file).get(skey) or {}
-    prev_sid = str(existing.get("claude_session_id") or "").strip() or None
-
-    if prev_sid and _is_long_session(existing):
-        old_sid, prev_sid = prev_sid, None
-
-        def _summary() -> str:
-            scmd = _build_claude_cmd(bin_path, mode="read", resume_id=old_sid, effort="low")
-            src, sout, _serr = _exec_claude_once(scmd, SUMMARY_PROMPT, chat_workdir, SUMMARY_TIMEOUT_SEC)
-            return _parse_claude_json_output(sout)[0] if src == 0 else ""
-
-        prompt_body = _with_summary(prompt_body, _summary)
-
-    resumed = bool(prev_sid)
-    att_dirs = _session_attachment_dirs(item)
-    effort = "low" if (fast and add_dir is None and not att_dirs) else None
-    cmd = _build_claude_cmd(bin_path, mode="read", resume_id=prev_sid, add_dir=add_dir, extra_dirs=att_dirs, effort=effort)
-    rc, stdout, _stderr = _exec_claude_once(cmd, prompt_body, chat_workdir, chat_timeout)
-    if rc != 0 and (prev_sid or effort):
-        resumed = False
-        cmd = _build_claude_cmd(bin_path, mode="read", resume_id=None, add_dir=add_dir, extra_dirs=att_dirs, effort=None)
-        rc, stdout, _stderr = _exec_claude_once(cmd, prompt_body, chat_workdir, chat_timeout)
-    if rc != 0 or not stdout.strip():
-        return None
-
-    reply_text, new_sid = _parse_claude_json_output(stdout)
-    if not reply_text:
-        return None
-
-    final_sid = new_sid or prev_sid
-    if final_sid:
-        save_session_record(
-            skey,
-            {
-                "claude_session_id": final_sid,
-                "room": str(item.get("room") or "default"),
-                "office_session_id": str(item.get("session_id") or "default"),
-                "repo_name": repo_name,
-                "repo_path": repo_path_str,
-                "branch": "",
-                "mode": "read" if repo_name else "chat",
-                **_session_length(existing if resumed else {}, stdout),
-            },
-            sessions_file=sessions_file,
-        )
-
-    if needs_approval_offer and repo_name and repo_path_str and clean_reply_fn(reply_text) != "__PASS__":
-        task_id = save_pending_work(
-            pkey,
-            {
-                "kind": "work",
-                "agent": "claude",
-                "repo_name": repo_name,
-                "repo_path": repo_path_str,
-                "create_if_missing": pending_create_if_missing,
-                "user_prompt": user_prompt,
-                "original_request": joined_request,
-            },
-            pending_file=pending_file,
-        )
-        banner_label = f"{repo_name} · 새 프로젝트" if pending_create_if_missing else repo_name
-        return _with_card(reply_text, _approval_banner("Claude", banner_label, task_id), clean_reply_fn)
-    if repo_name:
-        reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
-    else:
-        missing = missing_repo_note(joined_request, repos, allow_code_room=allow_code_room, forced=forced_plan)
-        if missing:
-            reply_text = reply_text + missing
-
-    return clean_reply_fn(reply_text)
-
-
 def _parse_agy_json_output(stdout: str) -> tuple[str, str | None]:
     """Parse `agy -p ... --output-format json` -> (response_text, conversation_id).
 
@@ -1726,21 +1432,135 @@ def _exec_agy_once(cmd: list[str], workdir: Path, timeout: int) -> tuple[int, st
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def _run_agy_work(
+class _Cli(NamedTuple):
+    """What differs between the two assistants' command-line tools. Everything else is shared below."""
+
+    agent: str  # source name in the room
+    mention: str  # name shown to the owner, after `@`
+    session_field: str  # where the sessions file keeps this tool's conversation id
+    run_once: Callable[..., tuple[int, str]]
+    parse: Callable[[str], tuple[str, str | None]]
+    isolate: Callable[..., Any]  # attachment folders and prompt to use for a read-only run
+    pick_model: Callable[[bool], str | None] | None  # None: the tool keeps its own default model
+
+
+class _Target(NamedTuple):
+    name: str
+    path: Path
+    is_new: bool
+
+
+def _claude_run_once(
+    bin_path: str, prompt: str, workdir: Path, timeout: int, *, mode: str, session_id: str | None,
+    add_dir: Path | None, dirs: list[Path], effort: str | None, model: str | None,
+) -> tuple[int, str]:
+    cmd = _build_claude_cmd(
+        bin_path, mode=mode, resume_id=session_id, add_dir=add_dir, extra_dirs=dirs, effort=effort
+    )
+    rc, stdout, _stderr = _exec_claude_once(cmd, prompt, workdir, timeout)
+    return rc, stdout
+
+
+def _agy_run_once(
+    bin_path: str, prompt: str, workdir: Path, timeout: int, *, mode: str, session_id: str | None,
+    add_dir: Path | None, dirs: list[Path], effort: str | None, model: str | None,
+) -> tuple[int, str]:
+    cmd = _build_agy_cmd(
+        bin_path, prompt, mode=mode, conversation_id=session_id, add_dir=add_dir, extra_dirs=dirs,
+        effort=effort, model=model,
+    )
+    rc, stdout, _stderr = _exec_agy_once(cmd, workdir, timeout)
+    return rc, stdout
+
+
+@contextlib.contextmanager
+def _attachments_as_is(folders: list[Path], prompt: str) -> Iterator[tuple[list[Path], str]]:
+    yield folders, prompt
+
+
+def _agy_model(fast: bool) -> str | None:
+    return (AGY_FAST_MODEL if fast and AGY_FAST_MODEL else AGY_MODEL) or None
+
+
+CLAUDE = _Cli(
+    agent="claude", mention="Claude", session_field="claude_session_id",
+    run_once=_claude_run_once, parse=_parse_claude_json_output,
+    isolate=_attachments_as_is, pick_model=None,
+)
+ANTIGRAVITY = _Cli(
+    agent="antigravity", mention="Antigravity", session_field="conversation_id",
+    run_once=_agy_run_once, parse=_parse_agy_json_output,
+    isolate=isolated_attachments, pick_model=_agy_model,
+)
+
+
+def _saved_session(cli: _Cli, skey: str, model: str | None, sessions_file: Path) -> tuple[dict[str, Any], str | None]:
+    """The saved record and the conversation id to continue, if it may be continued."""
+    record = load_sessions(sessions_file).get(skey) or {}
+    session_id = str(record.get(cli.session_field) or "").strip() or None
+    if model and str(record.get("model") or "").strip() != model:
+        # Avoid resuming an old conversation pinned to a previous default model (e.g. Claude Opus).
+        session_id = None
+    return record, session_id
+
+
+def _save_session(
+    cli: _Cli, skey: str, item: dict[str, Any], session_id: str | None, model: str | None,
+    fields: dict[str, Any], sessions_file: Path,
+) -> None:
+    if not session_id:
+        return
+    record = {
+        cli.session_field: session_id,
+        "room": str(item.get("room") or "default"),
+        "office_session_id": str(item.get("session_id") or "default"),
+        **fields,
+    }
+    if cli.pick_model:
+        record["model"] = model or ""
+    save_session_record(skey, record, sessions_file=sessions_file)
+
+
+def _run_with_fallbacks(
+    cli: _Cli, bin_path: str, prompt: str, workdir: Path, timeout: int, *, mode: str,
+    session_id: str | None, model: str | None, dirs: list[Path],
+    add_dir: Path | None = None, effort: str | None = None,
+) -> tuple[int, str, str | None, bool]:
+    """Run once, then retry without the old conversation, then without the chosen model.
+
+    Returns (exit code, stdout, model used, whether the old conversation was continued).
+    """
+    tries = [(session_id, effort, model)]
+    if session_id or effort:
+        tries.append((None, None, model))
+    if model:
+        tries.append((None, None, None))
+    for try_session, try_effort, try_model in tries:
+        rc, stdout = cli.run_once(
+            bin_path, prompt, workdir, timeout, mode=mode, session_id=try_session,
+            add_dir=add_dir, dirs=dirs, effort=try_effort, model=try_model,
+        )
+        if rc == 0:
+            break
+    return rc, stdout, try_model, bool(try_session)
+
+
+def _run_work(
+    cli: _Cli,
     bin_path: str,
     item: dict[str, Any],
     system: str,
     work_user_prompt: str,
-    repo_name: str,
-    repo_path: Path,
+    target: _Target,
     *,
     clean_reply_fn,
     sessions_file: Path,
     pending_file: Path,
     work_timeout: int,
     summary_hint: str = "",
-    create_if_missing: bool = False,
 ) -> str | None:
+    """Stage 2: edit the repo on its own `ai-office/*` branch."""
+    repo_name, repo_path, create_if_missing = target
     with _get_repo_work_lock(repo_path):
         created_note = ""
         if create_if_missing and not (repo_path / ".git").exists():
@@ -1756,65 +1576,36 @@ def _run_agy_work(
         branch = branch_or_err
 
         skey = session_key(item, scope=f"work:{repo_name}")
-        existing = load_sessions(sessions_file).get(skey) or {}
-        chosen_model = AGY_MODEL or None
-        prev_cid = str(existing.get("conversation_id") or "").strip() or None
-        if chosen_model and str(existing.get("model") or "").strip() != chosen_model:
-            prev_cid = None
+        model = cli.pick_model(False) if cli.pick_model else None
+        _record, prev_id = _saved_session(cli, skey, model, sessions_file)
 
         work_prompt = (
             f"{system}"
             + WORK_SAFETY_APPENDIX.format(branch=branch, repo_name=repo_name)
             + f"\n\n{work_user_prompt}"
         )
-
-        att_dirs = _session_attachment_dirs(item)
-        used_model = chosen_model
-        cmd = _build_agy_cmd(
-            bin_path, work_prompt, mode="work", conversation_id=prev_cid, extra_dirs=att_dirs, model=used_model
-        )
         try:
-            rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
-            if rc != 0 and prev_cid:
-                cmd = _build_agy_cmd(
-                    bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=used_model
-                )
-                rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
-            if rc != 0 and used_model:
-                used_model = None
-                cmd = _build_agy_cmd(
-                    bin_path, work_prompt, mode="work", conversation_id=None, extra_dirs=att_dirs, model=None
-                )
-                rc, stdout, _stderr = _exec_agy_once(cmd, repo_path, work_timeout)
+            rc, stdout, used_model, _resumed = _run_with_fallbacks(
+                cli, bin_path, work_prompt, repo_path, work_timeout, mode="work",
+                session_id=prev_id, model=model, dirs=_session_attachment_dirs(item),
+            )
         except subprocess.TimeoutExpired:
-            return clean_reply_fn(_work_timeout_reply("Antigravity", repo_name, repo_path, branch, work_timeout))
+            return clean_reply_fn(_work_timeout_reply(cli.mention, repo_name, repo_path, branch, work_timeout))
         if rc != 0 or not stdout.strip():
             return None
 
-        reply_text, new_cid = _parse_agy_json_output(stdout)
+        reply_text, new_id = cli.parse(stdout)
         if not reply_text:
             return None
 
-        final_cid = new_cid or prev_cid
-        if final_cid:
-            save_session_record(
-                skey,
-                {
-                    "conversation_id": final_cid,
-                    "room": str(item.get("room") or "default"),
-                    "office_session_id": str(item.get("session_id") or "default"),
-                    "repo_name": repo_name,
-                    "repo_path": str(repo_path),
-                    "branch": branch,
-                    "mode": "work",
-                    "model": used_model or "",
-                },
-                sessions_file=sessions_file,
-            )
-
+        _save_session(
+            cli, skey, item, new_id or prev_id, used_model,
+            {"repo_name": repo_name, "repo_path": str(repo_path), "branch": branch, "mode": "work"},
+            sessions_file,
+        )
         return _finish_work_reply(
-            agent="antigravity",
-            agent_mention="Antigravity",
+            agent=cli.agent,
+            agent_mention=cli.mention,
             item=item,
             repo_name=repo_name,
             repo_path=repo_path,
@@ -1824,6 +1615,208 @@ def _run_agy_work(
             pending_file=pending_file,
             clean_reply_fn=clean_reply_fn,
         )
+
+
+def _find_target(text: str, repos: dict[str, Path], search_roots: list[Path] | None) -> tuple[_Target | None, str]:
+    """The repo or `[새프로젝트:<name>]` the request names, as (target, error to show). Both empty: none named."""
+    matched = resolve_repo_from_text(text, repos)
+    if matched:
+        return _Target(*matched, is_new=False), ""
+    new_raw = extract_new_project_name(text)
+    if new_raw is None:
+        return None, ""
+    ok, name_or_err, path = resolve_new_project_target(new_raw, repos=repos, search_roots=search_roots)
+    if not ok or path is None:
+        return None, name_or_err
+    return _Target(name_or_err, path, is_new=not (path / ".git").exists()), ""
+
+
+def _run_linked(
+    cli: _Cli,
+    bin_path: str,
+    item: dict[str, Any],
+    system: str,
+    user_prompt: str,
+    *,
+    clean_reply_fn,
+    search_roots: list[Path] | None,
+    sessions_file: Path,
+    pending_file: Path,
+    chat_workdir: Path,
+    chat_timeout: int,
+    work_timeout: int,
+    fast: bool,
+) -> str | None:
+    """Answer one turn: a pending approval first, then an explicit `[작업]`, otherwise read-only chat."""
+    answer_texts = item.get("answer_to") or [str(item.get("message") or "")]
+    joined_request = "\n".join(str(t) for t in answer_texts)
+    pkey = pending_work_key(item, cli.agent)
+    pending = get_pending_work(pkey, pending_file=pending_file)
+
+    def start_work(target: _Target, prompt: str, summary_hint: str) -> str | None:
+        return _run_work(
+            cli, bin_path, item, system, prompt, target,
+            clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
+            pending_file=pending_file, work_timeout=work_timeout, summary_hint=summary_hint,
+        )
+
+    if pending:
+        handled = _handle_pending_action(
+            agent=cli.agent,
+            agent_mention=cli.mention,
+            item=item,
+            joined_request=joined_request,
+            fallback_prompt=user_prompt,
+            pending=pending,
+            pkey=pkey,
+            pending_file=pending_file,
+            run_work_fn=lambda name, path, prompt, hint, create=False: start_work(
+                _Target(name, path, create), prompt, hint
+            ),
+        )
+        if handled is not None:
+            return handled
+    else:
+        stale = no_pending_card_reply(joined_request)
+        if stale:
+            return stale
+
+    allow_code_room = is_code_room_item(item)
+    forced_plan = False
+    if is_work_trigger(joined_request):
+        if is_owner_direct_item(item):
+            repos = discover_repos(search_roots)
+            target, error = _find_target(joined_request, repos, search_roots)
+            if error:
+                return error
+            if target:
+                return start_work(target, user_prompt, joined_request)
+            repo_names = ", ".join(sorted(repos.keys())[:15]) or "(감지된 로컬 git 저장소 없음)"
+            return (
+                "어떤 저장소에서 작업할지 찾지 못했어요. 저장소 이름을 함께 적어 주세요!\n"
+                f"- 기존 저장소 예: `@{cli.mention} [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
+                f"- 새 프로젝트 예: `@{cli.mention} [작업] [새프로젝트:my-app] 초기 구조 만들어줘`\n"
+                f"- 감지된 로컬 저장소: `{repo_names}`"
+            )
+        if not allow_code_room:
+            return (
+                "로컬 저장소 코드 수정(`[작업]`)은 안전 규칙상 **대표님이 직접 지시하실 때만** 실행합니다. "
+                f"대표님께서 직접 `@{cli.mention} [작업] <저장소명> ...`으로 요청해 주세요."
+            )
+        # Another assistant passed `[작업]` on (e.g. Muse splitting the work). Do not refuse and
+        # do not edit: plan read-only and put an approval card up that only the owner can press.
+        forced_plan = True
+
+    # Stage 1: Chat / Read-Only mode with automatic session continuity + optional repo read access.
+    # A guest room never gets the owner's local repos or new-project scaffolding, not even to plan.
+    repos = discover_repos(search_roots) if allow_code_room else {}
+    target, error = _find_target(joined_request, repos, search_roots) if allow_code_room else (None, "")
+    if error:
+        return error
+    add_dir: Path | None = None
+    scope = "general"
+    offer_approval = False
+    appendix = ""
+    if target and target.is_new:
+        scope = f"new:{target.name}"
+        offer_approval = True
+        appendix = NEW_PROJECT_PLAN_APPENDIX.format(repo_name=target.name, target_path=str(target.path))
+    elif target:
+        add_dir = _safe_readonly_add_dir(target.name, target.path)
+        scope = f"read:{target.name}"
+        offer_approval = forced_plan or is_code_change_intent(joined_request)
+        appendix = READONLY_REPO_APPENDIX.format(repo_name=target.name, repo_path=str(add_dir))
+        if offer_approval:
+            appendix += APPROVAL_PLAN_APPENDIX.format(repo_path=str(add_dir))
+    prompt_body = f"{system}{appendix}\n\n{user_prompt}"
+
+    skey = session_key(item, scope=scope)
+    att_dirs = _session_attachment_dirs(item)
+    use_fast = bool(fast and add_dir is None and not att_dirs)
+    model = cli.pick_model(use_fast) if cli.pick_model else None
+    record, prev_id = _saved_session(cli, skey, model, sessions_file)
+
+    if prev_id and _is_long_session(record):
+        old_id, prev_id = prev_id, None
+
+        def _summary() -> str:
+            rc, out = cli.run_once(
+                bin_path, SUMMARY_PROMPT, chat_workdir, SUMMARY_TIMEOUT_SEC, mode="read",
+                session_id=old_id, add_dir=None, dirs=[], effort="low", model=model,
+            )
+            return cli.parse(out)[0] if rc == 0 else ""
+
+        prompt_body = _with_summary(prompt_body, _summary)
+
+    with cli.isolate(att_dirs, prompt_body) as (dirs, prompt):
+        rc, stdout, used_model, resumed = _run_with_fallbacks(
+            cli, bin_path, prompt, chat_workdir, chat_timeout, mode="read", session_id=prev_id,
+            model=model, dirs=dirs, add_dir=add_dir, effort="low" if use_fast else None,
+        )
+    if rc != 0 or not stdout.strip():
+        return None
+
+    reply_text, new_id = cli.parse(stdout)
+    if not reply_text:
+        return None
+
+    _save_session(
+        cli, skey, item, new_id or prev_id, used_model,
+        {
+            "repo_name": target.name if target else "",
+            "repo_path": str(target.path) if target else "",
+            "branch": "",
+            "mode": "read" if target else "chat",
+            **_session_length(record if resumed else {}, stdout),
+        },
+        sessions_file,
+    )
+
+    if target and offer_approval and clean_reply_fn(reply_text) != "__PASS__":
+        task_id = save_pending_work(
+            pkey,
+            {
+                "kind": "work",
+                "agent": cli.agent,
+                "repo_name": target.name,
+                "repo_path": str(target.path),
+                "create_if_missing": target.is_new,
+                "user_prompt": user_prompt,
+                "original_request": joined_request,
+            },
+            pending_file=pending_file,
+        )
+        banner_label = f"{target.name} · 새 프로젝트" if target.is_new else target.name
+        return _with_card(reply_text, _approval_banner(cli.mention, banner_label, task_id), clean_reply_fn)
+    if target:
+        reply_text = f"{reply_text}\n\n_(코드 연결: `{target.name}` · 대화 맥락 자동 유지)_"
+    else:
+        reply_text += missing_repo_note(joined_request, repos, allow_code_room=allow_code_room, forced=forced_plan)
+
+    return clean_reply_fn(reply_text)
+
+
+def run_claude_linked(
+    bin_path: str,
+    item: dict[str, Any],
+    system: str,
+    user_prompt: str,
+    *,
+    clean_reply_fn,
+    search_roots: list[Path] | None = None,
+    sessions_file: Path = SESSIONS_FILE,
+    pending_file: Path = PENDING_WORK_FILE,
+    chat_workdir: Path = DEFAULT_CHAT_WORKDIR,
+    chat_timeout: int = 120,
+    work_timeout: int = WORK_TIMEOUT_SEC,
+    fast: bool = False,
+) -> str | None:
+    """Run Claude Code CLI with session continuity, approval workflow, branch coding, and PR publish/merge."""
+    return _run_linked(
+        CLAUDE, bin_path, item, system, user_prompt, clean_reply_fn=clean_reply_fn,
+        search_roots=search_roots, sessions_file=sessions_file, pending_file=pending_file,
+        chat_workdir=chat_workdir, chat_timeout=chat_timeout, work_timeout=work_timeout, fast=fast,
+    )
 
 
 def run_agy_linked(
@@ -1841,216 +1834,9 @@ def run_agy_linked(
     work_timeout: int = WORK_TIMEOUT_SEC,
     fast: bool = False,
 ) -> str | None:
-    """Run Antigravity CLI (`agy`) with automatic conversation continuity, approval workflow, branch coding, and PR publish/merge."""
-    answer_texts = item.get("answer_to") or [str(item.get("message") or "")]
-    joined_request = "\n".join(str(t) for t in answer_texts)
-    pkey = pending_work_key(item, "antigravity")
-    pending = get_pending_work(pkey, pending_file=pending_file)
-
-    if pending:
-        handled = _handle_pending_action(
-            agent="antigravity",
-            agent_mention="Antigravity",
-            item=item,
-            joined_request=joined_request,
-            fallback_prompt=user_prompt,
-            pending=pending,
-            pkey=pkey,
-            pending_file=pending_file,
-            run_work_fn=lambda rname, rpath, sprompt, shint, cnew=False: _run_agy_work(
-                bin_path, item, system, sprompt, rname, rpath,
-                clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
-                pending_file=pending_file, work_timeout=work_timeout, summary_hint=shint,
-                create_if_missing=cnew,
-            ),
-        )
-        if handled is not None:
-            return handled
-    else:
-        stale = no_pending_card_reply(joined_request)
-        if stale:
-            return stale
-
-    wants_work = is_work_trigger(joined_request)
-    forced_plan = False
-    if wants_work and not is_owner_direct_item(item):
-        if not is_code_room_item(item):
-            return (
-                "로컬 저장소 코드 수정(`[작업]`)은 안전 규칙상 **대표님이 직접 지시하실 때만** 실행합니다. "
-                "대표님께서 직접 `@Antigravity [작업] <저장소명> ...`으로 요청해 주세요."
-            )
-        # Another assistant passed `[작업]` on (e.g. Muse splitting the work). Do not refuse and
-        # do not edit: plan read-only and put an approval card up that only the owner can press.
-        wants_work = False
-        forced_plan = True
-    if wants_work:
-
-        repos = discover_repos(search_roots)
-        matched = resolve_repo_from_text(joined_request, repos)
-        create_new = False
-        if not matched:
-            new_raw = extract_new_project_name(joined_request)
-            if new_raw is not None:
-                ok_new, name_or_err, target_path = resolve_new_project_target(
-                    new_raw, repos=repos, search_roots=search_roots
-                )
-                if not ok_new or target_path is None:
-                    return name_or_err
-                matched = (name_or_err, target_path)
-                create_new = not (target_path / ".git").exists()
-        if not matched:
-            repo_names = ", ".join(sorted(repos.keys())[:15]) or "(감지된 로컬 git 저장소 없음)"
-            return (
-                "어떤 저장소에서 작업할지 찾지 못했어요. 저장소 이름을 함께 적어 주세요!\n"
-                f"- 기존 저장소 예: `@Antigravity [작업] EarthCity 카메라 버그 수정하고 테스트 돌려줘`\n"
-                f"- 새 프로젝트 예: `@Antigravity [작업] [새프로젝트:my-app] 초기 구조 만들어줘`\n"
-                f"- 감지된 로컬 저장소: `{repo_names}`"
-            )
-
-        repo_name, repo_path = matched
-        return _run_agy_work(
-            bin_path, item, system, user_prompt, repo_name, repo_path,
-            clean_reply_fn=clean_reply_fn, sessions_file=sessions_file,
-            pending_file=pending_file, work_timeout=work_timeout, summary_hint=joined_request,
-            create_if_missing=create_new,
-        )
-
-    # Stage 1: Chat / Read-Only mode with automatic conversation continuity + optional repo read access.
-    # A guest room never gets the owner's local repos or new-project scaffolding, not even to plan.
-    allow_code_room = is_code_room_item(item)
-    repos = discover_repos(search_roots) if allow_code_room else {}
-    matched = resolve_repo_from_text(joined_request, repos)
-    add_dir: Path | None = None
-    repo_name = ""
-    repo_path_str = ""
-    scope = "general"
-    needs_approval_offer = False
-    pending_create_if_missing = False
-    prompt_body = f"{system}\n\n{user_prompt}"
-    if not matched and allow_code_room:
-        new_raw = extract_new_project_name(joined_request)
-        if new_raw is not None:
-            ok_new, name_or_err, target_path = resolve_new_project_target(
-                new_raw, repos=repos, search_roots=search_roots
-            )
-            if not ok_new or target_path is None:
-                return name_or_err
-            if (target_path / ".git").exists():
-                matched = (name_or_err, target_path)
-            else:
-                repo_name = name_or_err
-                repo_path_str = str(target_path)
-                scope = f"new:{repo_name}"
-                needs_approval_offer = True
-                pending_create_if_missing = True
-                prompt_body = (
-                    f"{system}"
-                    + NEW_PROJECT_PLAN_APPENDIX.format(repo_name=repo_name, target_path=repo_path_str)
-                    + f"\n\n{user_prompt}"
-                )
-    if matched:
-        repo_name, repo_path = matched
-        add_dir = _safe_readonly_add_dir(repo_name, repo_path)
-        repo_path_str = str(repo_path)
-        scope = f"read:{repo_name}"
-        needs_approval_offer = forced_plan or is_code_change_intent(joined_request)
-        extra = APPROVAL_PLAN_APPENDIX.format(repo_path=str(add_dir)) if needs_approval_offer else ""
-        prompt_body = (
-            f"{system}"
-            + READONLY_REPO_APPENDIX.format(repo_name=repo_name, repo_path=str(add_dir))
-            + extra
-            + f"\n\n{user_prompt}"
-        )
-
-    skey = session_key(item, scope=scope)
-    existing = load_sessions(sessions_file).get(skey) or {}
-    att_dirs = _session_attachment_dirs(item)
-    use_fast = bool(fast and add_dir is None and not att_dirs)
-    chosen_model = (AGY_FAST_MODEL if use_fast and AGY_FAST_MODEL else AGY_MODEL) or None
-    prev_cid = str(existing.get("conversation_id") or "").strip() or None
-    if chosen_model and str(existing.get("model") or "").strip() != chosen_model:
-        # Avoid resuming an old conversation pinned to a previous default model (e.g. Claude Opus).
-        prev_cid = None
-
-    if prev_cid and _is_long_session(existing):
-        old_cid, prev_cid = prev_cid, None
-
-        def _summary() -> str:
-            scmd = _build_agy_cmd(
-                bin_path, SUMMARY_PROMPT, mode="read", conversation_id=old_cid, effort="low", model=chosen_model
-            )
-            src, sout, _serr = _exec_agy_once(scmd, chat_workdir, SUMMARY_TIMEOUT_SEC)
-            return _parse_agy_json_output(sout)[0] if src == 0 else ""
-
-        prompt_body = _with_summary(prompt_body, _summary)
-
-    resumed = bool(prev_cid)
-    effort = "low" if use_fast else None
-    used_model = chosen_model
-    with isolated_attachments(att_dirs, prompt_body) as (dirs, prompt):
-        cmd = _build_agy_cmd(
-            bin_path, prompt, mode="read", conversation_id=prev_cid, add_dir=add_dir, extra_dirs=dirs, effort=effort, model=used_model
-        )
-        rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
-        if rc != 0 and (prev_cid or effort):
-            resumed = False
-            cmd = _build_agy_cmd(
-                bin_path, prompt, mode="read", conversation_id=None, add_dir=add_dir, extra_dirs=dirs, effort=None, model=used_model
-            )
-            rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
-        if rc != 0 and used_model:
-            resumed = False
-            used_model = None
-            cmd = _build_agy_cmd(
-                bin_path, prompt, mode="read", conversation_id=None, add_dir=add_dir, extra_dirs=dirs, effort=None, model=None
-            )
-            rc, stdout, _stderr = _exec_agy_once(cmd, chat_workdir, chat_timeout)
-    if rc != 0 or not stdout.strip():
-        return None
-
-    reply_text, new_cid = _parse_agy_json_output(stdout)
-    if not reply_text:
-        return None
-
-    final_cid = new_cid or prev_cid
-    if final_cid:
-        save_session_record(
-            skey,
-            {
-                "conversation_id": final_cid,
-                "room": str(item.get("room") or "default"),
-                "office_session_id": str(item.get("session_id") or "default"),
-                "repo_name": repo_name,
-                "repo_path": repo_path_str,
-                "branch": "",
-                "mode": "read" if repo_name else "chat",
-                "model": used_model or "",
-                **_session_length(existing if resumed else {}, stdout),
-            },
-            sessions_file=sessions_file,
-        )
-
-    if needs_approval_offer and repo_name and repo_path_str and clean_reply_fn(reply_text) != "__PASS__":
-        task_id = save_pending_work(
-            pkey,
-            {
-                "kind": "work",
-                "agent": "antigravity",
-                "repo_name": repo_name,
-                "repo_path": repo_path_str,
-                "create_if_missing": pending_create_if_missing,
-                "user_prompt": user_prompt,
-                "original_request": joined_request,
-            },
-            pending_file=pending_file,
-        )
-        banner_label = f"{repo_name} · 새 프로젝트" if pending_create_if_missing else repo_name
-        return _with_card(reply_text, _approval_banner("Antigravity", banner_label, task_id), clean_reply_fn)
-    if repo_name:
-        reply_text = f"{reply_text}\n\n_(코드 연결: `{repo_name}` · 대화 맥락 자동 유지)_"
-    else:
-        missing = missing_repo_note(joined_request, repos, allow_code_room=allow_code_room, forced=forced_plan)
-        if missing:
-            reply_text = reply_text + missing
-
-    return clean_reply_fn(reply_text)
+    """Run Antigravity CLI (`agy`) the same way as `run_claude_linked`."""
+    return _run_linked(
+        ANTIGRAVITY, bin_path, item, system, user_prompt, clean_reply_fn=clean_reply_fn,
+        search_roots=search_roots, sessions_file=sessions_file, pending_file=pending_file,
+        chat_workdir=chat_workdir, chat_timeout=chat_timeout, work_timeout=work_timeout, fast=fast,
+    )
